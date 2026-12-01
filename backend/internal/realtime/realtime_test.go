@@ -73,6 +73,10 @@ func TestArenaStateDeterministicSpeedClampAndDash(t *testing.T) {
 	if a1.Players[0].X != 195 || a1.Players[0].Y != 140 {
 		t.Fatalf("unexpected p1 position (%d,%d), want (195,140)", a1.Players[0].X, a1.Players[0].Y)
 	}
+	const wantGolden uint64 = 3442991113727572787
+	if a1.StateHash != wantGolden {
+		t.Fatalf("arena-v1 golden hash mismatch: got %d, want %d", a1.StateHash, wantGolden)
+	}
 }
 
 func TestWSDeltaCatchupAndSnapshotFallback(t *testing.T) {
