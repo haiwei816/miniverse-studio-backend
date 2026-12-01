@@ -105,6 +105,8 @@ func (s *Service) runOpsEventWriter() {
 
 func classifyOpsCategory(status int, code string) string {
 	switch {
+	case code == "activity_not_open":
+		return "item_activity_gate"
 	case status == 429 || code == "rate_limited" || code == "auth_rate_limited" || code == "companion_rate_limited":
 		return "rate_limit"
 	case code == "rulecore_unavailable" || code == "companion_model_unavailable" || code == "ops_agent_unavailable":

@@ -80,3 +80,29 @@ func TestGateway_FourHooks(t *testing.T) {
 		t.Fatalf("expected valid grounded output with safe PII unmasked, got downgraded=%v why=%q sum=%q", downgraded2, why2, sum)
 	}
 }
+
+func TestPolicy_RemediationBatchGuardrails(t *testing.T) {
+	// 1. Missing cohort grounding blocked
+	if ok, reason := CheckToolPolicy("propose_remediation_batch", json.RawMessage(`{"game_id":"sky-island","actions":[{"type":"inventory_clawback","item":"wood","amount":5}],"dry_run_summary":{"total_players":2},"reason":"fix leak"}`)); ok || reason != "policy_cohort_grounding_required" {
+		t.Fatalf("expected policy_cohort_grounding_required, got ok=%v reason=%q", ok, reason)
+	}
+	// 2. Missing dry-run summary blocked
+	if ok, reason := CheckToolPolicy("propose_remediation_batch", json.RawMessage(`{"game_id":"sky-island","cohort_id":"coh-1","actions":[{"type":"inventory_clawback","item":"wood","amount":5}],"reason":"fix leak"}`)); ok || reason != "policy_dry_run_required" {
+		t.Fatalf("expected policy_dry_run_required, got ok=%v reason=%q", ok, reason)
+	}
+	// 3. Reward grant exceeding MaxAIRecordRewardAmount blocked
+	if ok, reason := CheckToolPolicy("propose_remediation_batch", json.RawMessage(`{"game_id":"sky-island","cohort_id":"coh-1","actions":[{"type":"reward_grant","item":"wood","amount":50000}],"dry_run_summary":{"total_players":2},"reason":"fix leak"}`)); ok || reason != "policy_reward_amount_exceeded" {
+		t.Fatalf("expected policy_reward_amount_exceeded, got ok=%v reason=%q", ok, reason)
+	}
+	// 4. save_rollback or >500 players without canary blocked
+	if ok, reason := CheckToolPolicy("propose_remediation_batch", json.RawMessage(`{"game_id":"sky-island","cohort_id":"coh-1","actions":[{"type":"save_rollback","slot":"main","rollback_steps":1}],"dry_run_summary":{"total_players":2},"canary_size":0,"reason":"rollback leak"}`)); ok || reason != "policy_canary_required_for_high_risk" {
+		t.Fatalf("expected policy_canary_required_for_high_risk for save_rollback, got ok=%v reason=%q", ok, reason)
+	}
+	if ok, reason := CheckToolPolicy("propose_remediation_batch", json.RawMessage(`{"game_id":"sky-island","cohort_id":"coh-1","actions":[{"type":"inventory_clawback","item":"wood","amount":5}],"dry_run_summary":{"total_players":600},"canary_size":0,"reason":"large clawback"}`)); ok || reason != "policy_canary_required_for_high_risk" {
+		t.Fatalf("expected policy_canary_required_for_high_risk for >500 players, got ok=%v reason=%q", ok, reason)
+	}
+	// 5. Valid grounded + dry-run + canary passes
+	if ok, reason := CheckToolPolicy("propose_remediation_batch", json.RawMessage(`{"game_id":"sky-island","cohort_id":"coh-1","actions":[{"type":"save_rollback","slot":"main","rollback_steps":1}],"dry_run_summary":{"total_players":600},"canary_size":5,"reason":"rollback leak with canary"}`)); !ok {
+		t.Fatalf("expected valid remediation proposal to pass, got reason=%q", reason)
+	}
+}

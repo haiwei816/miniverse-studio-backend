@@ -12,7 +12,10 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v5"
 )
 
-const MaxAIRecordRewardAmount = int64(10000)
+const (
+	MaxAIRecordRewardAmount          = int64(10000)
+	HighRiskRemediationPlayerThreshold = 500
+)
 
 // ValidateArgsAgainstSchema compiles and validates raw JSON tool arguments against a JSON Schema map.
 func ValidateArgsAgainstSchema(toolName string, schema map[string]any, rawArgs []byte) error {
@@ -67,6 +70,49 @@ func CheckToolPolicy(toolName string, rawArgs []byte) (bool, string) {
 		}
 		if err := json.Unmarshal(rawArgs, &p); err != nil || len(strings.TrimSpace(p.Reason)) < 3 {
 			return false, "policy_reason_required"
+		}
+	case "propose_remediation_batch":
+		var p struct {
+			CohortID      string   `json:"cohort_id"`
+			CSVChecksum   string   `json:"csv_checksum"`
+			Players       []string `json:"players"`
+			CanarySize    int      `json:"canary_size"`
+			Reason        string   `json:"reason"`
+			Actions       []struct {
+				Type   string `json:"type"`
+				Amount int64  `json:"amount"`
+			} `json:"actions"`
+			DryRunSummary *struct {
+				TotalPlayers int `json:"total_players"`
+			} `json:"dry_run_summary"`
+		}
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return false, "invalid_tool_arguments"
+		}
+		if len(strings.TrimSpace(p.Reason)) < 3 {
+			return false, "policy_reason_required"
+		}
+		if len(p.Actions) < 1 || len(p.Actions) > 10 {
+			return false, "policy_invalid_actions"
+		}
+		hasGroundedCohort := strings.TrimSpace(p.CohortID) != "" || (strings.TrimSpace(p.CSVChecksum) != "" && len(p.Players) > 0)
+		if !hasGroundedCohort {
+			return false, "policy_cohort_grounding_required"
+		}
+		if p.DryRunSummary == nil || p.DryRunSummary.TotalPlayers <= 0 {
+			return false, "policy_dry_run_required"
+		}
+		hasSaveRollback := false
+		for _, act := range p.Actions {
+			if act.Type == "reward_grant" && act.Amount > MaxAIRecordRewardAmount {
+				return false, "policy_reward_amount_exceeded"
+			}
+			if act.Type == "save_rollback" {
+				hasSaveRollback = true
+			}
+		}
+		if (p.DryRunSummary.TotalPlayers > HighRiskRemediationPlayerThreshold || hasSaveRollback) && p.CanarySize < 1 {
+			return false, "policy_canary_required_for_high_risk"
 		}
 	}
 	return true, ""

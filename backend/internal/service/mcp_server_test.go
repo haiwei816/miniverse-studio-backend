@@ -183,3 +183,41 @@ func TestMCPExplainRewardIssueAndControlledProposal(t *testing.T) {
 		t.Fatalf("expected pending state, got %+v", rpc.Result.StructuredContent)
 	}
 }
+
+func TestMCPRemediationToolsRBACAndValidation(t *testing.T) {
+	// support role sees analyze_anomaly_cohort and dry_run_remediation, but NOT propose_remediation_batch
+	fSupport := &mcpFixture{role: "support", allowedGames: map[string]bool{"sky-island": true}}
+	dbSupport := sql.OpenDB(fSupport)
+	defer dbSupport.Close()
+	sSupport := New(dbSupport, true)
+	muxSupport := http.NewServeMux()
+	sSupport.mcpRoutes(muxSupport)
+
+	listRec := callMCPHTTP(muxSupport, "tok", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if listRec.Code != 200 || !strings.Contains(listRec.Body.String(), "analyze_anomaly_cohort") || !strings.Contains(listRec.Body.String(), "dry_run_remediation") || strings.Contains(listRec.Body.String(), "propose_remediation_batch") {
+		t.Fatalf("unexpected tools/list for support: %d %s", listRec.Code, listRec.Body.String())
+	}
+
+	callSupport := callMCPHTTP(muxSupport, "tok", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"propose_remediation_batch","arguments":{"game_id":"sky-island","cohort_id":"coh-1","actions":[{"type":"inventory_clawback","item":"wood","amount":5}],"dry_run_summary":{"total_players":1},"reason":"test"}}}`)
+	if !strings.Contains(callSupport.Body.String(), `"code":-32602`) || fSupport.requestsCreated != 0 {
+		t.Fatalf("support should not call propose_remediation_batch: %s", callSupport.Body.String())
+	}
+
+	// operator cannot propose_remediation_batch without grounded cohort or dry_run_summary
+	fOp := &mcpFixture{role: "operator", allowedGames: map[string]bool{"sky-island": true}}
+	dbOp := sql.OpenDB(fOp)
+	defer dbOp.Close()
+	sOp := New(dbOp, true)
+	muxOp := http.NewServeMux()
+	sOp.mcpRoutes(muxOp)
+
+	noCohort := callMCPHTTP(muxOp, "tok", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"propose_remediation_batch","arguments":{"game_id":"sky-island","players":["p1"],"actions":[{"type":"inventory_clawback","item":"wood","amount":5}],"dry_run_summary":{"total_players":1},"reason":"test"}}}`)
+	if !strings.Contains(noCohort.Body.String(), "cohort_grounding_required") || fOp.requestsCreated != 0 {
+		t.Fatalf("expected cohort_grounding_required, got %s", noCohort.Body.String())
+	}
+
+	noDryRun := callMCPHTTP(muxOp, "tok", `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"propose_remediation_batch","arguments":{"game_id":"sky-island","cohort_id":"coh-1","actions":[{"type":"inventory_clawback","item":"wood","amount":5}],"reason":"test"}}}`)
+	if !strings.Contains(noDryRun.Body.String(), "dry_run_required") || fOp.requestsCreated != 0 {
+		t.Fatalf("expected dry_run_required, got %s", noDryRun.Body.String())
+	}
+}

@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	TopicRewardBatch = "miniverse.reward.batch"
-	TopicOpsEvents   = "miniverse.ops.events"
-	maxRelayAttempts = 5
+	TopicRewardBatch      = "miniverse.reward.batch"
+	TopicRemediationBatch = "miniverse.remediation.batch"
+	TopicOpsEvents        = "miniverse.ops.events"
+	maxRelayAttempts      = 5
 )
 
 // Message represents a queued domain event.

@@ -51,6 +51,24 @@ type PlayerBanRequest struct {
 	ExpiresAt *int64 `json:"expires_at,omitempty"`
 }
 
+func (s *Service) validateActivityPayloadBasic(ctx context.Context, g string, raw json.RawMessage) error {
+	a, e := readActivity(raw)
+	if e != nil {
+		return bad(400, "invalid_activity")
+	}
+	if e = validateActivity(a); e != nil {
+		return e
+	}
+	var n int
+	if e = s.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM items WHERE game_id=? AND id=?", g, a.Item).Scan(&n); e != nil {
+		return e
+	}
+	if a.Amount > 0 && n != 1 {
+		return bad(400, "unknown_item")
+	}
+	return nil
+}
+
 func (s *Service) validatePayload(ctx context.Context, g, kind string, raw json.RawMessage) error {
 	switch kind {
 	case "reward":
@@ -106,19 +124,14 @@ func (s *Service) validatePayload(ctx context.Context, g, kind string, raw json.
 			return bad(400, "unknown_item")
 		}
 	case "activity":
-		a, e := readActivity(raw)
-		if e != nil {
-			return bad(400, "invalid_activity")
-		}
-		if e = validateActivity(a); e != nil {
+		if e := s.validateActivityPayloadBasic(ctx, g, raw); e != nil {
 			return e
 		}
-		var n int
-		if e = s.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM items WHERE game_id=? AND id=?", g, a.Item).Scan(&n); e != nil {
+		a, _ := readActivity(raw)
+		if conflicts, e := s.preflightActivity(ctx, g, a); e != nil {
 			return e
-		}
-		if a.Amount > 0 && n != 1 {
-			return bad(400, "unknown_item")
+		} else if len(conflicts) > 0 {
+			return bad(409, "preflight_item_activity_conflict")
 		}
 	case "activity_stop":
 		var b ActivityStopRequest
@@ -183,6 +196,49 @@ func (s *Service) validatePayload(ctx context.Context, g, kind string, raw json.
 		}
 		if n != 1 {
 			return bad(404, "player_not_found")
+		}
+	case "remediation_batch":
+		var b RemediationBatchRequest
+		if e := json.Unmarshal(raw, &b); e != nil {
+			return bad(400, "invalid_remediation_request")
+		}
+		if e := validateRemediationActions(ctx, s.DB, g, b.Actions); e != nil {
+			return e
+		}
+		if b.CanarySize < 0 || b.CanarySize > 500 {
+			return bad(400, "invalid_canary_size")
+		}
+		players, _, e := s.resolveRemediationPlayers(ctx, g, b.CohortID, b.Players, b.Tiers)
+		if e != nil {
+			return e
+		}
+		if len(players) < 1 || len(players) > 50000 {
+			return bad(400, "no_target_players")
+		}
+		validPlayers, e := s.filterExistingProfiles(ctx, g, players)
+		if e != nil {
+			return e
+		}
+		if len(validPlayers) != len(players) {
+			return bad(400, "unknown_player")
+		}
+	case "remediation_undo":
+		var b RemediationUndoRequest
+		if e := json.Unmarshal(raw, &b); e != nil || strings.TrimSpace(b.SourceJobID) == "" || len(b.SourceJobID) > 64 {
+			return bad(400, "invalid_remediation_undo")
+		}
+		var mode, state string
+		if e := s.DB.QueryRowContext(ctx, "SELECT mode,state FROM remediation_jobs WHERE game_id=? AND id=?", g, strings.TrimSpace(b.SourceJobID)).Scan(&mode, &state); e != nil {
+			if e == sql.ErrNoRows {
+				return bad(404, "remediation_job_not_found")
+			}
+			return e
+		}
+		if mode != "remediation" {
+			return bad(400, "invalid_undo_source")
+		}
+		if state != "completed" && state != "partial_failed" && state != "canary_paused" {
+			return bad(409, "remediation_job_not_undoable")
 		}
 	default:
 		return bad(400, "invalid_request_kind")
@@ -403,6 +459,93 @@ func (s *Service) operationsRoutes(m *http.ServeMux) {
 						}); e != nil {
 							return e
 						}
+					case "remediation_batch":
+						var v RemediationBatchRequest
+						if e := json.Unmarshal(raw, &v); e != nil {
+							return e
+						}
+						players, resolvedChecksum, e := s.resolveRemediationPlayers(r.Context(), a.Game, v.CohortID, v.Players, v.Tiers)
+						if e != nil {
+							return e
+						}
+						if len(players) == 0 {
+							return bad(400, "no_target_players")
+						}
+						_ = resolvedChecksum
+						riskLevel, recCanary := computeRemediationRisk(len(players), v.Actions)
+						canarySize := v.CanarySize
+						if canarySize == 0 && len(players) > 500 {
+							canarySize = recCanary
+						}
+						phase := "full"
+						if canarySize > 0 && canarySize < len(players) {
+							phase = "canary"
+						}
+						drySummaryRaw := []byte("{}")
+						if v.DryRunSummary != nil {
+							if m, mErr := json.Marshal(v.DryRunSummary); mErr == nil {
+								drySummaryRaw = m
+							}
+						}
+						actionsRaw, _ := json.Marshal(v.Actions)
+						if len(actionsRaw) == 0 {
+							actionsRaw = []byte("[]")
+						}
+						jobID := "rem-" + random()[:16]
+						now := time.Now().Unix()
+						if _, e := tx.ExecContext(r.Context(),
+							"INSERT INTO remediation_jobs(id,game_id,request_id,cohort_id,parent_job_id,mode,risk_level,canary_size,canary_passed,state,total_players,dry_run_summary,actions_dsl,created_at,updated_at) VALUES(?,?,?,?,'','remediation',?,?,FALSE,'queued',?,?,?,?,?)",
+							jobID, a.Game, id, strings.TrimSpace(v.CohortID), riskLevel, canarySize, len(players), drySummaryRaw, actionsRaw, now, now,
+						); e != nil {
+							return e
+						}
+						if e := mq.EnqueueTx(r.Context(), tx, "outbox-"+jobID, mq.TopicRemediationBatch, a.Game, remediationJobMessage{
+							JobID:      jobID,
+							GameID:     a.Game,
+							RequestID:  id,
+							CohortID:   strings.TrimSpace(v.CohortID),
+							Mode:       "remediation",
+							Phase:      phase,
+							Players:    players,
+							Actions:    v.Actions,
+							CanarySize: canarySize,
+						}); e != nil {
+							return e
+						}
+					case "remediation_undo":
+						var v RemediationUndoRequest
+						if e := json.Unmarshal(raw, &v); e != nil {
+							return e
+						}
+						srcID := strings.TrimSpace(v.SourceJobID)
+						var srcMode, srcState string
+						if e := tx.QueryRowContext(r.Context(), "SELECT mode,state FROM remediation_jobs WHERE game_id=? AND id=? FOR UPDATE", a.Game, srcID).Scan(&srcMode, &srcState); e != nil {
+							if e == sql.ErrNoRows {
+								return bad(404, "remediation_job_not_found")
+							}
+							return e
+						}
+						if srcMode != "remediation" {
+							return bad(400, "invalid_undo_source")
+						}
+						jobID := "rem-" + random()[:16]
+						now := time.Now().Unix()
+						if _, e := tx.ExecContext(r.Context(),
+							"INSERT INTO remediation_jobs(id,game_id,request_id,cohort_id,parent_job_id,mode,risk_level,canary_size,canary_passed,state,total_players,dry_run_summary,actions_dsl,created_at,updated_at) VALUES(?,?,?,'',?,'undo','normal',0,FALSE,'queued',0,JSON_OBJECT(),JSON_ARRAY(),?,?)",
+							jobID, a.Game, id, srcID, now, now,
+						); e != nil {
+							return e
+						}
+						if e := mq.EnqueueTx(r.Context(), tx, "outbox-"+jobID, mq.TopicRemediationBatch, a.Game, remediationJobMessage{
+							JobID:       jobID,
+							GameID:      a.Game,
+							RequestID:   id,
+							ParentJobID: srcID,
+							Mode:        "undo",
+							Phase:       "full",
+						}); e != nil {
+							return e
+						}
 					}
 				}
 				if _, e := tx.ExecContext(r.Context(), "UPDATE gm_requests SET state=?,reviewer=? WHERE game_id=? AND id=?", next, a.ID, a.Game, id); e != nil {
@@ -429,7 +572,7 @@ func (s *Service) operationsRoutes(m *http.ServeMux) {
 					if json.Unmarshal(approvedRaw, &v) == nil {
 						s.InvalidateBanCache(v.PlayerID)
 					}
-				case "reward_batch":
+				case "reward_batch", "remediation_batch", "remediation_undo":
 					if s.OutboxRelay != nil {
 						s.OutboxRelay.Wake()
 					}

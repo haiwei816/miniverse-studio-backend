@@ -512,6 +512,7 @@ func (s *Service) Routes(m *http.ServeMux) {
 	s.companionRoutes(m)
 	s.playerPlatformRoutes(m)
 	s.opsObservabilityRoutes(m)
+	s.remediationRoutes(m)
 	s.mcpRoutes(m)
 	s.opsAgentRoutes(m)
 }

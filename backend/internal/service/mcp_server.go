@@ -559,6 +559,206 @@ func (s *Service) newMCPServer() *mcp.Server {
 		}, nil
 	})
 
+	remediationActionSchema := map[string]any{
+		"type":     "object",
+		"required": []string{"type"},
+		"properties": map[string]any{
+			"type":             map[string]any{"type": "string", "enum": []string{"inventory_clawback", "mail_revoke", "save_rollback", "reward_grant"}},
+			"item":             map[string]any{"type": "string"},
+			"amount":           map[string]any{"type": "integer", "minimum": 1, "maximum": 1000000},
+			"conflict_policy":  map[string]any{"type": "string", "enum": []string{"strict", "clamp_zero", "allow_debt"}},
+			"grant_key_prefix": map[string]any{"type": "string"},
+			"window_start":     map[string]any{"type": "integer"},
+			"window_end":       map[string]any{"type": "integer"},
+			"slot":             map[string]any{"type": "string"},
+			"target_revision":  map[string]any{"type": "integer", "minimum": 1},
+			"rollback_steps":   map[string]any{"type": "integer", "minimum": 1},
+		},
+	}
+
+	srv.RegisterTool(mcp.ToolSpec{
+		Name:        "analyze_anomaly_cohort",
+		Description: "只读群体影响评估：根据 CSV 玩家列表或 item_id + 时间窗口扫描流水与榜单，自动按 Tier 1(未消费)/Tier 2(已消费)/Tier 3(已进榜外溢) 分层统计并生成 cohort_id。",
+		ReadOnly:    true,
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"game_id"},
+			"properties": map[string]any{
+				"game_id":      map[string]any{"type": "string"},
+				"csv_text":     map[string]any{"type": "string", "description": "可选：异常玩家 CSV 文本（每行首列为 player_id）"},
+				"item_id":      map[string]any{"type": "string", "description": "可选：按道具 ID 扫描 grants/inventory_ledger"},
+				"window_start": map[string]any{"type": "integer"},
+				"window_end":   map[string]any{"type": "integer"},
+				"limit":        map[string]any{"type": "integer", "minimum": 1, "maximum": 5000},
+			},
+		},
+	}, func(ctx context.Context, args json.RawMessage) (any, error) {
+		gm, ok := mcpGMFromCtx(ctx)
+		if !ok {
+			return nil, bad(401, "gm_unauthorized")
+		}
+		var b struct {
+			GameID      string `json:"game_id"`
+			CSVText     string `json:"csv_text"`
+			ItemID      string `json:"item_id"`
+			WindowStart int64  `json:"window_start"`
+			WindowEnd   int64  `json:"window_end"`
+			Limit       int    `json:"limit"`
+		}
+		if err := json.Unmarshal(args, &b); err != nil || strings.TrimSpace(b.GameID) == "" {
+			return nil, bad(400, "invalid_arguments")
+		}
+		authGM, err := s.authorizeGMGame(ctx, gm, b.GameID, "read")
+		if err != nil {
+			return nil, err
+		}
+		return s.analyzeAnomalyCohort(ctx, authGM, CohortAnalyzeRequest{
+			CSVText:     b.CSVText,
+			ItemID:      b.ItemID,
+			WindowStart: b.WindowStart,
+			WindowEnd:   b.WindowEnd,
+			Limit:       b.Limit,
+		})
+	})
+
+	srv.RegisterTool(mcp.ToolSpec{
+		Name:        "dry_run_remediation",
+		Description: "只读修复试跑（Dry-Run Diff）：针对 cohort_id 或玩家列表模拟执行修复 DSL，返回直接成功/扣至0或记欠债/人工复核统计及逐玩家改前改后预览，不修改数据库。",
+		ReadOnly:    true,
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"game_id", "actions"},
+			"properties": map[string]any{
+				"game_id":   map[string]any{"type": "string"},
+				"cohort_id": map[string]any{"type": "string"},
+				"players":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"tiers":     map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 1, "maximum": 3}},
+				"actions":   map[string]any{"type": "array", "minItems": 1, "maxItems": 10, "items": remediationActionSchema},
+			},
+		},
+	}, func(ctx context.Context, args json.RawMessage) (any, error) {
+		gm, ok := mcpGMFromCtx(ctx)
+		if !ok {
+			return nil, bad(401, "gm_unauthorized")
+		}
+		var b struct {
+			GameID   string              `json:"game_id"`
+			CohortID string              `json:"cohort_id"`
+			Players  []string            `json:"players"`
+			Tiers    []int               `json:"tiers"`
+			Actions  []RemediationAction `json:"actions"`
+		}
+		if err := json.Unmarshal(args, &b); err != nil || strings.TrimSpace(b.GameID) == "" {
+			return nil, bad(400, "invalid_arguments")
+		}
+		if _, err := s.authorizeGMGame(ctx, gm, b.GameID, "read"); err != nil {
+			return nil, err
+		}
+		return s.dryRunRemediation(ctx, b.GameID, RemediationBatchRequest{
+			CohortID: b.CohortID,
+			Players:  b.Players,
+			Tiers:    b.Tiers,
+			Actions:  b.Actions,
+		})
+	})
+
+	srv.RegisterTool(mcp.ToolSpec{
+		Name:        "propose_remediation_batch",
+		Description: "受控写操作：基于已核实的 cohort_id（或带 checksum 的 CSV 列表）与 Dry-Run 预览，创建 state=pending 的批量修复工单（remediation_batch），须经人类 reviewer 批准后方可通过 Outbox 异步执行。",
+		ReadOnly:    false,
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"game_id", "actions", "reason"},
+			"properties": map[string]any{
+				"game_id":      map[string]any{"type": "string"},
+				"cohort_id":    map[string]any{"type": "string"},
+				"csv_checksum": map[string]any{"type": "string"},
+				"players":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"tiers":        map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 1, "maximum": 3}},
+				"actions":      map[string]any{"type": "array", "minItems": 1, "maxItems": 10, "items": remediationActionSchema},
+				"canary_size":  map[string]any{"type": "integer", "minimum": 0, "maximum": 500},
+				"dry_run_summary": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"total_players": map[string]any{"type": "integer", "minimum": 1},
+						"summary_text":  map[string]any{"type": "string"},
+					},
+				},
+				"reason":     map[string]any{"type": "string", "minLength": 3, "maxLength": 240},
+				"request_id": map[string]any{"type": "string"},
+			},
+		},
+	}, func(ctx context.Context, args json.RawMessage) (any, error) {
+		gm, ok := mcpGMFromCtx(ctx)
+		if !ok {
+			return nil, bad(401, "gm_unauthorized")
+		}
+		var b struct {
+			GameID        string                    `json:"game_id"`
+			CohortID      string                    `json:"cohort_id"`
+			CSVChecksum   string                    `json:"csv_checksum"`
+			Players       []string                  `json:"players"`
+			Tiers         []int                     `json:"tiers"`
+			Actions       []RemediationAction       `json:"actions"`
+			CanarySize    int                       `json:"canary_size"`
+			DryRunSummary *RemediationDryRunSummary `json:"dry_run_summary"`
+			Reason        string                    `json:"reason"`
+			RequestID     string                    `json:"request_id"`
+		}
+		if err := json.Unmarshal(args, &b); err != nil || strings.TrimSpace(b.GameID) == "" {
+			return nil, bad(400, "invalid_arguments")
+		}
+		authGM, err := s.authorizeGMGame(ctx, gm, b.GameID, "write")
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(b.CohortID) == "" && (strings.TrimSpace(b.CSVChecksum) == "" || len(b.Players) == 0) {
+			return nil, bad(400, "cohort_grounding_required")
+		}
+		if b.DryRunSummary == nil || b.DryRunSummary.TotalPlayers <= 0 {
+			return nil, bad(400, "dry_run_required")
+		}
+		reason, err := sanitizeAIReason("[AI-MCP]", b.Reason)
+		if err != nil {
+			return nil, err
+		}
+		reqObj := RemediationBatchRequest{
+			CohortID:    strings.TrimSpace(b.CohortID),
+			CSVChecksum: strings.TrimSpace(b.CSVChecksum),
+			Players:     b.Players,
+			Tiers:       b.Tiers,
+			Actions:     b.Actions,
+			CanarySize:  b.CanarySize,
+		}
+		dryRun, err := s.dryRunRemediation(ctx, b.GameID, reqObj)
+		if err != nil {
+			return nil, err
+		}
+		if dryRun.Summary.RiskLevel == "high" && reqObj.CanarySize < 1 {
+			reqObj.CanarySize = dryRun.Summary.RecommendedCanary
+		}
+		reqObj.DryRunSummary = &dryRun.Summary
+		reqID := strings.TrimSpace(b.RequestID)
+		if reqID == "" {
+			reqID = "mcp-rem-" + random()[:16]
+		}
+		payload, _ := json.Marshal(reqObj)
+		createdID, err := s.createGMRequest(ctx, authGM, reqID, "remediation_batch", reason, payload)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"request_id":              createdID,
+			"kind":                    "remediation_batch",
+			"state":                   "pending",
+			"creator":                 authGM.ID,
+			"requires_human_approval": true,
+			"risk_level":              dryRun.Summary.RiskLevel,
+			"canary_size":             reqObj.CanarySize,
+			"dry_run_summary":         dryRun.Summary,
+		}, nil
+	})
+
 	srv.RegisterResource(mcp.ResourceSpec{
 		URI:         "miniverse://health/snapshot",
 		Name:        "Service Health Snapshot",
@@ -609,9 +809,11 @@ const opsRunbookMarkdown = `# MiniVerse Ops Troubleshooting Runbook
 - **transaction_busy (503)**: MySQL 死锁/锁超时重试耗尽，结合 telemetry.deadlock_retries 与近期并发写热点分析。
 - **rulecore_circuit_open (503)**: RuleCore 连续失败触发三态熔断器快速失败保护，等待 3 秒冷却后自动进入 Half-Open 探测恢复。
 - **outbox_dlq / batch_grant_jobs**: 大批量发奖由 Transactional Outbox + Kafka 异步分批执行，失败超限转入 DLQ，可通过 inspect_mq_and_jobs 核查。
+- **activity_not_open (409)**: 道具绑定了 required_activity_id，但目标活动未启用或未到开放时间窗；消耗被事前门禁拦截并自动记入 ops_events(category=item_activity_gate)。
+- **线上误发/道具提前流出修复**: 先用 analyze_anomaly_cohort 按 CSV 或道具流水圈定波及人群与 Tier1/2/3 分层，再用 dry_run_remediation 生成改前/改后 Diff，最后通过 propose_remediation_batch 提交 pending 工单（高风险强制灰度 Canary，支持基于快照一键 Undo）。
 
 ## 2. 受控运维护栏
-- AI / MCP 仅允许执行只读诊断工具，或生成 state=pending 的审批草案（propose_reward_compensation / propose_activity_stop / propose_player_freeze）。
+- AI / MCP 仅允许执行只读诊断工具，或生成 state=pending 的审批草案（propose_reward_compensation / propose_activity_stop / propose_player_freeze / propose_remediation_batch）。
 - 任何写操作必须由另一位具备 approve 权限的管理员（reviewer / admin）核对证据后人工批准。
 `
 
@@ -628,6 +830,8 @@ func searchRunbookChunks(query string, topK int) []map[string]any {
 		{id: "rate_limited", title: "rate_limited (429) / 限流采样", body: "触发单机或 Redis 两级限流（普通 600/min，登录 30/min）。系统采用 429 突发采样与异步微批写入 ops_events 保护 MySQL 连接池。"},
 		{id: "outbox_dlq", title: "outbox / batch_grant_jobs 异步发奖", body: "大批量或全服补偿通过 Outbox + Kafka 异步分批执行。使用 inspect_mq_and_jobs 检查 outbox_events 待投递/DLQ 计数及 batch_grant_jobs 进度。"},
 		{id: "hitl_guardrails", title: "AI 四钩子护栏与双人审批", body: "AI Gateway 在 LLMInput/ToolPreInvoke/ToolPostInvoke/LLMOutput 执行 PII 脱敏、Schema 校验、单笔额度限制（<=10000）与 Groundedness 校验，写操作仅生成 pending 工单。"},
+		{id: "item_activity_gate", title: "activity_not_open (409) / 道具-活动前置门禁", body: "items.required_activity_id 绑定活动后，/inventory/consume 在目标活动未启用或未到时间窗时返回 409 activity_not_open；策划侧可通过 /planner/preflight 拦截提前投放冲突。"},
+		{id: "remediation_workbench", title: "AI 受控批量修复工作台 (analyze_anomaly_cohort / dry_run_remediation / propose_remediation_batch)", body: "先调用 analyze_anomaly_cohort 对 CSV 或道具流水做 Tier1/2/3 分层评估，再调用 dry_run_remediation 试跑 Diff，最后用 propose_remediation_batch 提交 pending 审批单（支持欠债扣减、灰度 Canary 与基于快照的一键 Undo）。"},
 	}
 	qLower := strings.ToLower(query)
 	terms := strings.Fields(strings.NewReplacer(",", " ", "，", " ", ":", " ", "_", " ").Replace(qLower))

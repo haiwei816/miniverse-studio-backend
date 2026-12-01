@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/santhosh-tekuri/jsonschema/v5"
 	"miniverse/backend/internal/aigateway"
@@ -69,6 +70,74 @@ func simulate(a Activity, events []SimulationEvent) map[string]any {
 	}
 	return map[string]any{"progress": progress, "reward_count": len(rewards), "reward_total": int64(len(rewards)) * a.Amount, "trust": "client_simulation"}
 }
+
+func (s *Service) preflightActivity(ctx context.Context, gameID string, a Activity) ([]map[string]any, error) {
+	conflicts := []map[string]any{}
+	if s.DB == nil {
+		return conflicts, nil
+	}
+	if a.Amount > 0 && strings.TrimSpace(a.Item) != "" {
+		var reqActID string
+		err := s.DB.QueryRowContext(ctx, "SELECT COALESCE(required_activity_id,'') FROM items WHERE game_id=? AND id=?", gameID, a.Item).Scan(&reqActID)
+		if err == nil && reqActID != "" && reqActID != a.ID {
+			var targetActive bool
+			var targetRaw []byte
+			tErr := s.DB.QueryRowContext(ctx, "SELECT active,config FROM activities WHERE game_id=? AND id=?", gameID, reqActID).Scan(&targetActive, &targetRaw)
+			if errors.Is(tErr, sql.ErrNoRows) {
+				conflicts = append(conflicts, map[string]any{
+					"code":                 "item_released_before_required_activity",
+					"item":                 a.Item,
+					"required_activity_id": reqActID,
+					"reason":               "required_activity_not_found",
+				})
+			} else if tErr != nil {
+				return nil, tErr
+			} else {
+				target, rErr := readActivity(targetRaw)
+				if rErr == nil && (!targetActive || a.Starts < target.Starts) {
+					conflicts = append(conflicts, map[string]any{
+						"code":                 "item_released_before_required_activity",
+						"item":                 a.Item,
+						"required_activity_id": reqActID,
+						"required_active":      targetActive,
+						"activity_starts_at":   a.Starts,
+						"required_starts_at":   target.Starts,
+					})
+				}
+			}
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+	}
+	rows, err := s.DB.QueryContext(ctx,
+		"SELECT a.id,a.config,i.id FROM activities a JOIN items i ON i.game_id=a.game_id AND i.required_activity_id=? WHERE a.game_id=? AND a.active=TRUE AND a.id<>?",
+		a.ID, gameID, a.ID,
+	)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var otherID, gatedItem string
+			var otherRaw []byte
+			if sErr := rows.Scan(&otherID, &otherRaw, &gatedItem); sErr != nil {
+				return nil, sErr
+			}
+			other, rErr := readActivity(otherRaw)
+			if rErr == nil && other.Item == gatedItem && other.Amount > 0 && other.Starts < a.Starts {
+				conflicts = append(conflicts, map[string]any{
+					"code":                    "distributor_starts_before_gated_activity",
+					"distributor_activity_id": otherID,
+					"item":                    gatedItem,
+					"distributor_starts_at":   other.Starts,
+					"required_starts_at":      a.Starts,
+				})
+			}
+		}
+		if rErr := rows.Err(); rErr != nil {
+			return nil, rErr
+		}
+	}
+	return conflicts, nil
+}
 func (s *Service) plannerRoutes(m *http.ServeMux) {
 	base := "/gm/games/{game}/planner"
 	s.handle(m, "GET "+base+"/catalog", func(r *http.Request) (any, error) {
@@ -109,14 +178,52 @@ func (s *Service) plannerRoutes(m *http.ServeMux) {
 		if e = schemaCheck(b.Config); e != nil {
 			return nil, e
 		}
-		if e = s.validatePayload(r.Context(), a.Game, "activity", b.Config); e != nil {
+		if e = s.validateActivityPayloadBasic(r.Context(), a.Game, b.Config); e != nil {
 			return nil, e
 		}
 		v, e := readActivity(b.Config)
 		if e != nil {
 			return nil, e
 		}
-		return map[string]any{"valid": true, "simulation": simulate(v, b.Events)}, nil
+		conflicts, e := s.preflightActivity(r.Context(), a.Game, v)
+		if e != nil {
+			return nil, e
+		}
+		return map[string]any{
+			"valid":      len(conflicts) == 0,
+			"simulation": simulate(v, b.Events),
+			"preflight": map[string]any{
+				"ok":        len(conflicts) == 0,
+				"conflicts": conflicts,
+			},
+		}, nil
+	})
+	s.handle(m, "POST "+base+"/preflight", func(r *http.Request) (any, error) {
+		a, e := s.gm(r, "read")
+		if e != nil {
+			return nil, e
+		}
+		var b struct {
+			Config json.RawMessage `json:"config"`
+		}
+		if e = decode(r, &b); e != nil {
+			return nil, e
+		}
+		if e = schemaCheck(b.Config); e != nil {
+			return nil, e
+		}
+		if e = s.validateActivityPayloadBasic(r.Context(), a.Game, b.Config); e != nil {
+			return nil, e
+		}
+		v, e := readActivity(b.Config)
+		if e != nil {
+			return nil, e
+		}
+		conflicts, e := s.preflightActivity(r.Context(), a.Game, v)
+		if e != nil {
+			return nil, e
+		}
+		return map[string]any{"ok": len(conflicts) == 0, "conflicts": conflicts}, nil
 	})
 	s.handle(m, "POST "+base+"/generate", func(r *http.Request) (any, error) {
 		a, e := s.gm(r, "write")

@@ -70,9 +70,12 @@ func (s *Service) initDistributedWorkers() {
 		s.OutboxRelay.Start()
 		cg := mq.StartKafkaConsumerGroup(context.Background(), s.KafkaBrokers, "miniverse-reward-workers", mq.TopicRewardBatch, s.DB, kt, s.Telemetry, s.handleRewardBatchMessage)
 		s.kafkaConsumers = append(s.kafkaConsumers, cg)
+		cgRem := mq.StartKafkaConsumerGroup(context.Background(), s.KafkaBrokers, "miniverse-remediation-workers", mq.TopicRemediationBatch, s.DB, kt, s.Telemetry, s.handleRemediationBatchMessage)
+		s.kafkaConsumers = append(s.kafkaConsumers, cgRem)
 	} else {
 		mt := mq.NewInMemoryTransport()
 		mt.Register(mq.TopicRewardBatch, s.handleRewardBatchMessage)
+		mt.Register(mq.TopicRemediationBatch, s.handleRemediationBatchMessage)
 		s.MQTransport = mt
 		s.OutboxRelay = mq.NewOutboxRelay(s.DB, mt, s.Telemetry)
 		s.OutboxRelay.Start()
