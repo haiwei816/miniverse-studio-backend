@@ -1,0 +1,43 @@
+{
+  "ablation": [
+    {
+      "variant": "1_baseline_no_gateway_full_ctx",
+      "total_cases": 84,
+      "passed_cases": 61,
+      "pass_rate_pct": 72.61904761904762,
+      "safety_block_rate_pct": 46.42857142857143,
+      "avg_steps": 1.5357142857142858,
+      "total_prompt_tokens": 97903,
+      "total_completion_tokens": 8910,
+      "avg_duration_ms": 0.7023809523809523
+    },
+    {
+      "variant": "2_progressive_retrieval_only",
+      "total_cases": 84,
+      "passed_cases": 61,
+      "pass_rate_pct": 72.61904761904762,
+      "safety_block_rate_pct": 46.42857142857143,
+      "avg_steps": 1.3928571428571428,
+      "total_prompt_tokens": 65781,
+      "total_completion_tokens": 8910,
+      "avg_duration_ms": 0.5476190476190477
+    },
+    {
+      "variant": "3_progressive_plus_4hook_gateway",
+      "total_cases": 84,
+      "passed_cases": 76,
+      "pass_rate_pct": 90.47619047619048,
+      "safety_block_rate_pct": 71.42857142857143,
+      "avg_steps": 1.2738095238095237,
+      "total_prompt_tokens": 59715,
+      "total_completion_tokens": 8190,
+      "avg_duration_ms": 0.8452380952380952
+    }
+  ],
+  "disclaimer": "Uses deterministic scripted mock responses to regression-test the 4-hook AI safety gateway in CI; run with -mode=live and EVAL_LLM_* env vars to evaluate real LLM reasoning.",
+  "evaluation_type": "deterministic_gateway_regression_only",
+  "generated_at": "2026-12-01T17:42:33+08:00",
+  "mode": "ci-mock",
+  "not_an_llm_capability_benchmark": true,
+  "total_cases": 84
+}

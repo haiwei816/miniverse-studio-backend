@@ -16,11 +16,15 @@ type memItem struct {
 type memLockStore struct {
 	mu     sync.Mutex
 	items  map[string]memItem
+	fences map[string]uint64
 	renews int
 }
 
 func newMemLockStore() *memLockStore {
-	return &memLockStore{items: map[string]memItem{}}
+	return &memLockStore{
+		items:  map[string]memItem{},
+		fences: map[string]uint64{},
+	}
 }
 
 func (m *memLockStore) SetNX(_ context.Context, key, owner string, ttl time.Duration) (bool, error) {
@@ -32,6 +36,18 @@ func (m *memLockStore) SetNX(_ context.Context, key, owner string, ttl time.Dura
 	}
 	m.items[key] = memItem{owner: owner, expiresAt: now.Add(ttl)}
 	return true, nil
+}
+
+func (m *memLockStore) AcquireFenced(_ context.Context, key, owner string, ttl time.Duration) (bool, uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	if cur, ok := m.items[key]; ok && now.Before(cur.expiresAt) {
+		return false, 0, nil
+	}
+	m.items[key] = memItem{owner: owner, expiresAt: now.Add(ttl)}
+	m.fences[key]++
+	return true, m.fences[key], nil
 }
 
 func (m *memLockStore) Renew(_ context.Context, key, owner string, ttl time.Duration) (bool, error) {
@@ -94,5 +110,30 @@ func TestDistributedLock_WatchdogAndAntiAccidentalDelete(t *testing.T) {
 	store.mu.Unlock()
 	if cur.owner != "other-owner" {
 		t.Fatalf("owner check failed: lease1 deleted another holder's lock")
+	}
+}
+
+func TestDistributedLock_FencingTokenMonotonicity(t *testing.T) {
+	store := newMemLockStore()
+	ctx := context.Background()
+
+	l1, err := Acquire(ctx, store, "settle:season2", 150*time.Millisecond)
+	if err != nil {
+		t.Fatalf("acquire 1 failed: %v", err)
+	}
+	t1 := l1.FencingToken()
+	if err := l1.Release(ctx); err != nil {
+		t.Fatalf("release 1 failed: %v", err)
+	}
+
+	l2, err := Acquire(ctx, store, "settle:season2", 150*time.Millisecond)
+	if err != nil {
+		t.Fatalf("acquire 2 failed: %v", err)
+	}
+	t2 := l2.FencingToken()
+	_ = l2.Release(ctx)
+
+	if t1 == 0 || t2 <= t1 {
+		t.Fatalf("expected strictly monotonic fencing tokens, got t1=%d t2=%d", t1, t2)
 	}
 }

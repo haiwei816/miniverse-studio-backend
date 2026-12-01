@@ -19,6 +19,13 @@ var (
 )
 
 var (
+	// acquireScript atomically claims KEYS[1] with NX/PX and advances monotonic fencing counter KEYS[2].
+	acquireScript = redis.NewScript(`
+if redis.call("SET", KEYS[1], ARGV[1], "NX", "PX", ARGV[2]) then
+	return redis.call("INCR", KEYS[2])
+end
+return 0
+`)
 	// renewScript extends TTL only if the caller still owns the key.
 	renewScript = redis.NewScript(`
 if redis.call("GET", KEYS[1]) == ARGV[1] then
@@ -42,6 +49,12 @@ type Store interface {
 	Unlock(ctx context.Context, key, owner string) (bool, error)
 }
 
+// FencingStore extends Store with atomic monotonically increasing fencing tokens per lock acquisition.
+type FencingStore interface {
+	Store
+	AcquireFenced(ctx context.Context, key, owner string, ttl time.Duration) (bool, uint64, error)
+}
+
 type RedisStore struct {
 	rdb *redis.Client
 }
@@ -55,6 +68,17 @@ func NewRedisStore(rdb *redis.Client) *RedisStore {
 
 func (s *RedisStore) SetNX(ctx context.Context, key, owner string, ttl time.Duration) (bool, error) {
 	return s.rdb.SetNX(ctx, key, owner, ttl).Result()
+}
+
+func (s *RedisStore) AcquireFenced(ctx context.Context, key, owner string, ttl time.Duration) (bool, uint64, error) {
+	res, err := acquireScript.Run(ctx, s.rdb, []string{key, key + ":fence"}, owner, ttl.Milliseconds()).Int64()
+	if err != nil {
+		return false, 0, err
+	}
+	if res <= 0 {
+		return false, 0, nil
+	}
+	return true, uint64(res), nil
 }
 
 func (s *RedisStore) Renew(ctx context.Context, key, owner string, ttl time.Duration) (bool, error) {
@@ -78,6 +102,7 @@ type Lease struct {
 	store  Store
 	key    string
 	owner  string
+	token  uint64
 	stop   func()
 	lost   chan struct{}
 	once   sync.Once
@@ -99,7 +124,14 @@ func Acquire(ctx context.Context, store Store, key string, ttl time.Duration) (*
 		ttl = 150 * time.Millisecond
 	}
 	owner := newOwnerToken()
-	ok, err := store.SetNX(ctx, key, owner, ttl)
+	var ok bool
+	var token uint64
+	var err error
+	if fs, isFenced := store.(FencingStore); isFenced {
+		ok, token, err = fs.AcquireFenced(ctx, key, owner, ttl)
+	} else {
+		ok, err = store.SetNX(ctx, key, owner, ttl)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -136,9 +168,18 @@ func Acquire(ctx context.Context, store Store, key string, ttl time.Duration) (*
 		store: store,
 		key:   key,
 		owner: owner,
+		token: token,
 		lost:  lost,
 		stop:  func() { cancel(); <-done },
 	}, nil
+}
+
+// FencingToken returns the strictly monotonic token assigned when this lease was acquired.
+func (l *Lease) FencingToken() uint64 {
+	if l == nil {
+		return 0
+	}
+	return l.token
 }
 
 // Lost returns a channel closed if Watchdog fails to renew ownership.

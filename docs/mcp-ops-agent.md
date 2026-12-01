@@ -45,11 +45,12 @@ MiniVerse Studio Backend 内置符合 **MCP JSON-RPC 2.0**（`protocolVersion: "
 
 ## 3. MCP 工具与资源清单
 
-### 3.1 工具列表（12 个）
+### 3.1 工具列表（17 个）
 
 | 工具名 | 权限类别 | 说明与主要关联表 |
 | --- | --- | --- |
 | `inspect_service_health` | ReadOnly | 返回 `db_ready`、连接池 `db_pool`、Schema 版本、5 分钟 QPS/错误率、P50/P95/P99、死锁重试、限流及 RuleCore 实时探活状态 |
+| `inspect_realtime_rooms` | ReadOnly | 查询 Real-Time Runtime 房服实例状态（`Running`/`Draining`/`Shutdown`）、活跃房间数、Tick 进度与 WS 延迟指标 |
 | `diagnose_player` | ReadOnly | 聚合 360° 玩家视图：档案、云存档、近期存档历史、活动进度、发奖流水、库存、流水账本、邮件、事件、榜分、回放与近期 `ops_events` |
 | `inspect_player_summary` | ReadOnly | 轻量级渐进式摘要（未领/过期邮件计数与近 3 条 `ops_events`），用于低 Token 消耗的首轮定位 |
 | `search_runbook` | ReadOnly | 渐进式检索运维 Runbook 知识库分块（BM25/关键词重排），按需返回 Top-K 排障章节 |
@@ -57,12 +58,20 @@ MiniVerse Studio Backend 内置符合 **MCP JSON-RPC 2.0**（`protocolVersion: "
 | `trace_request` | ReadOnly | 根据 `X-Request-ID` 横向关联同游戏下的 `ops_events` 与 `audits` 操作记录 |
 | `explain_reward_issue` | ReadOnly | 专项诊断“完成活动未收到道具”：串查活动开放窗、`client_allowed`、事件上报、`activity_progress`、`grants`、`mail`（未领/过期/已删/已领）与 `inventory_ledger` |
 | `query_audit_trail` | ReadOnly | 查询指定游戏最近的 `audits` 审计记录与 `gm_requests` 审批工单 |
-| `inspect_mq_and_jobs` | ReadOnly | 查询 Transactional Outbox 事件积压/DLQ 状态与 `batch_grant_jobs` 异步发奖进度 |
+| `inspect_mq_and_jobs` | ReadOnly | 查询 Transactional Outbox 事件积压/DLQ 状态与 `batch_grant_jobs` / `remediation_jobs` 异步任务进度 |
+| `analyze_anomaly_cohort` | ReadOnly | 面向线上异常事故按活动/道具/时间窗圈选受影响玩家群体并分为 Tier 1/2/3（仅落库 cohort 供后续试算与绑定） |
+| `dry_run_remediation` | ReadOnly | 只读模拟执行回收/扣债/撤销邮件/回滚存档/补发动作，汇总受影响人数、夹断或负库存欠债人数、建议灰度规模 |
 | `propose_reward_compensation` | 受控写（`admin`/`operator`） | 生成单玩家 `kind='reward'` 补偿审批单（`state='pending'`），受 AI 网关单笔上限保护且需人工复核批准 |
 | `propose_activity_stop` | 受控写（`admin`/`operator`） | 生成 `kind='activity_stop'` 停用异常活动审批单（`state='pending'`），人工批准后将 `activities.active` 设为 `FALSE` |
 | `propose_player_freeze` | 受控写（`admin`/`operator`） | 生成 `kind='player_ban'` 封禁异常玩家审批单（`state='pending'`），人工批准后秒级踢下线 |
+| `propose_instance_drain` | 受控写（`admin`/`operator`） | 生成 `kind='instance_drain'` 摘流实时房服实例审批单（`state='pending'`），人工批准后停止分配新房间并等待现有房间自然结算 |
+| `propose_remediation_batch` | 受控写（`admin`/`operator`） | 生成 `kind='remediation_batch'` 异常群体批量修复审批单，AI 网关强制要求已完成 `cohort_id` 绑定、`dry_run_summary` 试算及高危 `canary_size >= 1` |
 
 > 系统已统一接入四钩子安全 AI 网关（`internal/aigateway`：PII 脱敏与注入拦截、Schema/OPA 策略与死循环熔断、合法 JSON 裁剪、Groundedness 幻觉降级），并在 `POST /gm/games/{game}/ops-agent/diagnose/stream` 提供 SSE 流式诊断推送。
+>
+> ### 评测说明（`cmd/eval` 双模式）
+> - `go run ./cmd/eval -mode=ci-mock`：84 条确定性安全网关回归测试（仅验证 4 钩子拦截、Schema 校验、PII 脱敏与渐进式检索 Token 消融，**不代表真实 LLM 能力评测**；输出参见 [gateway-regression-eval.json](file:///d:/MVP/miniverse-studio-backend/docs/verification/gateway-regression-eval.json)）。
+> - `EVAL_LLM_BASE_URL=... EVAL_LLM_MODEL=... EVAL_LLM_API_KEY=... go run ./cmd/eval -mode=live`：接入真实 OpenAI/Anthropic 兼容大模型执行 84 条端到端 Ops Agent 评测。
 
 ### 3.2 只读资源（3 个）
 

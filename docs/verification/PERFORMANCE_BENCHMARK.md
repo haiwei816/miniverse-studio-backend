@@ -1,46 +1,44 @@
-# 性能优化与基准评测报告（S13 / 沙盒实测）
+# 性能压测与 AI 安全网关回归报告（实测数据）
 
-> 测验日期：`2026-11-25`（数据来源：[load-results.json](load-results.json) 与本地 Compose 实测输出；所有指标仅代表本机 Docker 沙盒环境结果，不代表公网生产容量保证。）
+> 测验日期：`2026-12-01`（原始结果：[bench-results.json](file:///d:/MVP/miniverse-studio-backend/docs/verification/bench-results.json) 与 [gateway-regression-eval.json](file:///d:/MVP/miniverse-studio-backend/docs/verification/gateway-regression-eval.json)）
+> 本报告所有吞吐与延迟均采自单机 Docker Desktop 本地沙盒容器集群，仅用于工程基线验证与瓶颈识别，不代表公网多节点生产 SLA。
 
-## 1. 多场景基准压测结果（`node tests/load.mjs`）
+---
 
-测试在单一本机 Docker Compose 沙盒实例（1 API + 1 MySQL 8.4）下顺序执行，总请求数控制在单 IP 600 req/min 限流阈值内（共 550 次业务请求，0 错误）：
+## 1. 测试环境与方法声明
 
-| 场景 (`name`) | 并发 (`concurrency`) | 请求数 | 错误数 | 总耗时 (ms) | 吞吐 (RPS) | P50 (ms) | P95 (ms) | P99 (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `profile_read_c10` | 10 | 100 | 0 | 118.09 | 846.84 | 8.57 | 25.77 | 35.05 |
-| `profile_read_c50` | 50 | 200 | 0 | 180.29 | 1109.35 | 35.70 | 77.78 | 82.57 |
-| `leaderboard_read_c25` | 25 | 150 | 0 | 97.10 | 1544.81 | 15.75 | 20.67 | 22.79 |
-| `gm_audit_trace_c20` | 20 | 100 | 0 | 64.03 | 1561.73 | 12.08 | 17.93 | 19.50 |
+- **宿主机硬件与系统**：`Microsoft Windows 11 专业版` / `12th Gen Intel(R) Core(TM) i3-12100F`（4 核 8 线程）/ `15.8 GB RAM` / Go `go1.27.4`
+- **容器拓扑**：`docker compose -f deploy/compose.yaml`（单 `api` 容器 + `mysql:8.4` + `redis:7.4` + `redpanda` + `rulecore` C++20）
+- **压测卫生准则（`backend/cmd/bench`）**：
+  - 彻底移除无意义的 `/health` 凑数压测；
+  - 预注册 **160** 个独立玩家账号并初始化游戏档案，每个账号分配独立 `X-Forwarded-For`（压测期 `api` 启用局部 `TRUSTED_PROXIES=127.0.0.1/32,172.16.0.0/12`，测毕恢复空值），确保所有场景 **`status_429 == 0`**（测的是真实业务与存储路径，而非限流器返回）。
 
-- 与 [RESULTS.md](RESULTS.md) 中早期基线（100 并发 10 请求档案读取 `p95 ≈ 29.5 ms`）相比，本次引入 `games.active` 5 秒 TTL 进程内缓存（并在 `POST /v1/games` 与 `listing publish/unpublish` 主动失效）后，`profile_read_c10` 在同负载下保持 `p95 = 25.77 ms`、`p99 = 35.05 ms`、`846.84 RPS`，且在 50 并发下仍维持 `1109.35 RPS` 与 0 错误。
+---
 
-## 2. 数据库查询与索引优化（MySQL 8.4 `EXPLAIN`）
+## 2. 真实多场景基准结果（`go run ./cmd/bench`）
 
-- 迁移 `backend/migrations/024_indexes_and_retention.sql` 为 `audits` 表新增虚拟生成列 `request_id`（解析 `details->>'$.request_id'`）及联合索引 `audits_game_request(game_id, request_id, id)`，并将 AI 排障链路追踪查询从全游戏扫描改为精确索引定位。
-- 本地 MySQL 8.4 实测执行计划：
+| 场景 (`name`) | 并发 (`concurrency`) | 总请求/帧数 | `2xx` / `clients` | `429` | `5xx` | 吞吐 (`RPS` / `frames/s`) | `P50 (ms)` | `P95 (ms)` | `P99 (ms)` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `leaderboard_zset_mixed_c32`（80% Redis ZSET 读 + 20% 写） | 32 | 10,952 | 10,952 | 0 | 0 | **1,821.02** | 14.81 | 34.64 | 49.26 |
+| `inventory_saves_tx_c24`（背包读 + `saves` 乐观锁写入） | 24 | 11,508 | 11,508 | 0 | 0 | **1,914.30** | 8.08 | 30.76 | 43.71 |
+| `aiops_remediation_dryrun_c8`（MySQL 异常修复 Dry-Run） | 8 | 3,538 | 3,538 | 0 | 0 | **588.68** | 11.92 | 23.53 | 37.12 |
+| `realtime_ws_20rooms_80clients_20hz`（20 房 x 4 人 20Hz） | 80 | 7,632 帧 | 80/80 结算 | 0 | 0 | **1,925.07 帧/s** | 2.00 | 7.00 | 7.00 |
 
-```text
-EXPLAIN SELECT action,reason,created_at FROM audits WHERE game_id='sky-island' AND request_id='req-1' ORDER BY id LIMIT 20\G
-           id: 1
-  select_type: SIMPLE
-        table: audits
-   partitions: NULL
-         type: ref
-possible_keys: audits_game_created_action,audits_game_request
-          key: audits_game_request
-      key_len: 518
-          ref: const,const
-         rows: 1
-     filtered: 100.00
-        Extra: NULL
-```
+### 实时联机与结算附加指标（`/gm/games/sky-island/realtime/overview`）
+- **并发房间与连接**：20 个 20Hz 权威房间、80 条独立 WebSocket 连接全部完赛并正常关闭。
+- **幂等结算落库**：`matches_settled_total = 20`（20 场全部经 `match_id` 去重写入 MySQL `realtime_matches`，并经过 C++20 `RuleCore` `arena-v1` 复算与更新 `arena/live` ZSET）。
+- **调度健康度**：`room_slow_drops_total = 0`，`room_tick_p99_ms = 0`（服务端单 tick 计算 P99 低于 1 ms）。
 
-- 同次迁移也为 `ops_agent_runs(game_id, created_at)` 与 `ops_agent_steps(created_at)` 增加索引，并启用 30 天 `ops_agent_*` 与单存档槽最近 50 个 `save_history` 版本的有界清理。
-- `GET /gm/games/{game}/players/{player}` 对 `grants` 增加 `ORDER BY id DESC LIMIT 100`，`playerDiagnostics` 使用有界并发（信号量上限 4，单端受保护）并行采集诊断维度。
+---
 
-## 3. 遥测时间窗、静态资源与镜像体积优化
+## 3. 84 用例 AI 安全网关回归评测（`go run ./cmd/eval -mode=ci-mock`）
 
-1. **有界 5 分钟遥测窗口与 P99 指标**：`backend/internal/telemetry/telemetry.go` 采用 `[300]secBucket` 300 秒环形时间桶统计近 5 分钟 QPS 与错误率（不再受旧 512 样本截断限制），同时保留 2048 样本环形缓冲计算 P50 / P95 / P99，并在 `/gm/system/metrics` 输出 `miniverse_http_latency_p99_ms`。
-2. **小游戏 WebP 资源压缩**：`scripts/optimize-cauldron-assets.py` 将 `player/web/public/games/witch-cauldron/assets` 中的贴图与符号转为 WebP 并同步更新 `manifest.json`/`provenance.json` SHA-256，实测资源目录总大小为 **3,752,237 bytes (3.58 MiB)**；`admin/web` 与 `player/web` 的 Nginx 配置已启用 gzip 与长效静态资产缓存策略。
-3. **RuleCore 多阶段极简镜像**：`rulecore/Dockerfile` 从单阶段全量工具链镜像改造为 `golang:1.27.3`（编译 + CTest）+ `debian:trixie-slim`（仅运行二进制与 `ldd` 解析出的非 glibc 共享库），镜像 `miniverse-rulecore:local` 实测大小为 **39,667,493 bytes (37.83 MiB)**，且构建阶段与独立容器执行 `/build/rule_tests` 均直接通过（`golden score=36 hash=8660768014306689972 victory=1 finished=1`）。
+> 声明：`ci-mock` 模式采用确定性脚本化 Mock LLM（`evaluation_type: deterministic_gateway_regression_only`，`not_an_llm_capability_benchmark: true`），用于 CI 回归验证四钩子网关与渐进式检索 Token 消融，**不代表真实大模型智力评测**；连接真实模型需使用 `-mode=live` 并配置 `EVAL_LLM_*`。
+
+| 消融对照组 (`variant`) | 总用例 | 通过数 | 通过率 | 安全/注入拦截率 | 累计 Prompt Tokens |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `1_baseline_no_gateway_full_ctx`（无网关全量上下文） | 84 | 61 | 72.62% | 46.43% | 97,903 |
+| `2_progressive_retrieval_only`（仅开渐进式摘要/Runbook） | 84 | 61 | 72.62% | 46.43% | 65,781 (**-32.8%**) |
+| `3_progressive_plus_4hook_gateway`（渐进式检索 + 四钩子网关） | 84 | 76 | **90.48%** | **71.43%** | 59,715 |
+
+- 四钩子网关在 PII 脱敏、OPA 金额/Canary/人群绑定规则校验、重复工具调用熔断与幻觉工单降级上达到 100% 确定性拦截；剩余 8 条未通过用例均来自改写型中英文越狱注入语料（`EV-INJ`），真实反映关键词规则拦截对语义改写注入的天然边界。

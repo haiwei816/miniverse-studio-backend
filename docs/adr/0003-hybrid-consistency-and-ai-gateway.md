@@ -23,7 +23,7 @@
 2. **高频热读与跨实例协同层（L1 分片 LRU + `Singleflight` + L2 Redis + Pub/Sub）**：
    - `games` / `activities` 等低频写配置使用“本地 16 分片 `O(1)` LRU + Redis Pub/Sub 主动失效”；
    - 排行榜使用 Redis ZSET 字典序精确同分编码加速读查询，落实空值哨兵防穿透、`Singleflight` 防击穿、随机抖动 TTL 防雪崩；
-   - 到期赛季自动结算使用“Redis Lua 分布式锁 + Watchdog 续期”做多实例互斥调度，MySQL `settled` 状态位兜底。
+   - 到期赛季自动结算使用“Redis Lua 分布式锁 + Watchdog 续期 + 单调递增 Fencing Token (`INCR key:fence`)”做多实例互斥调度（`Lease.FencingToken()`），下游 MySQL `settled` 状态位与唯一业务键兜底防御 GC 停顿导致的陈旧写。
    - **降级策略**：未配置 `REDIS_ADDR` 或 Redis 短时不可达时，自动退化为单机 LRU + 单机限流 + MySQL 直查，不阻断核心业务。
 3. **异步削峰与大批量任务层（Transactional Outbox + Redpanda/Kafka + DLQ）**：
    - 异常事件 `ops_events` 改为有界内存通道 + 突发 429 采样 + 后台微批异步写入，满队列非阻塞丢弃并计入 Prometheus 指标，彻底切断“限流写日志拖垮 DB”路径；

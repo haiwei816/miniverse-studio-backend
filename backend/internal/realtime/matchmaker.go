@@ -352,7 +352,11 @@ func normalizeMatchReq(req MatchRequest) MatchRequest {
 		req.Season = "live"
 	}
 	if req.RewardItem == "" {
-		req.RewardItem = "arena_medal"
+		if req.GameID == "card-game" {
+			req.RewardItem = "gem"
+		} else {
+			req.RewardItem = "wood"
+		}
 	}
 	if req.WinnerReward <= 0 {
 		req.WinnerReward = 1

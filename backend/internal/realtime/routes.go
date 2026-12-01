@@ -210,12 +210,12 @@ func (s *Service) handleJoinRoom(r *http.Request) (any, error) {
 }
 
 func (s *Service) handleGMOverview(r *http.Request) (any, error) {
-	a, err := s.cfg.GameBackend.AuthorizeGM(r, "ops:read")
+	a, err := s.cfg.GameBackend.AuthorizeGM(r, "read")
 	if err != nil {
 		return nil, err
 	}
 	gameID := r.PathValue("game")
-	if _, err := s.cfg.GameBackend.AuthorizeGMGame(r.Context(), a, gameID, "ops:read"); err != nil {
+	if _, err := s.cfg.GameBackend.AuthorizeGMGame(r.Context(), a, gameID, "read"); err != nil {
 		return nil, err
 	}
 	return s.registry.Snapshot(r.Context(), gameID), nil
