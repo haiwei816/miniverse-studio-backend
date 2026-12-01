@@ -1,0 +1,171 @@
+package realtime
+
+import (
+	"encoding/json"
+	"miniverse/backend/internal/telemetry"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+const (
+	writeWait      = 3 * time.Second
+	pongWait       = 15 * time.Second
+	pingPeriod     = 5 * time.Second
+	maxMessageSize = 8192
+	sendQueueCap   = 64
+)
+
+// ClientConn wraps one WebSocket connection with separated readPump and writePump goroutines.
+//
+// Concurrency invariants:
+//   - Only the Room Actor (or Close) closes sendCh via closeOnce.
+//   - TrySend never blocks the Room Actor: if sendCh (cap=64) is full, the slow client is
+//     force-closed and dropped so one stalled TCP receiver never stalls room ticks.
+//   - writePump is the sole writer to ws.Conn; readPump is the sole reader.
+type ClientConn struct {
+	PlayerID  string
+	ws        *websocket.Conn
+	sendCh    chan []byte
+	closeOnce sync.Once
+	drainOnce sync.Once
+	closedCh  chan struct{}
+	drainCh   chan struct{}
+	onInput   func(ClientFrame)
+	onClose   func(*ClientConn)
+	tel       *telemetry.Recorder
+	wg        sync.WaitGroup
+}
+
+func NewClientConn(playerID string, ws *websocket.Conn, tel *telemetry.Recorder, onInput func(ClientFrame), onClose func(*ClientConn)) *ClientConn {
+	c := &ClientConn{
+		PlayerID: playerID,
+		ws:       ws,
+		sendCh:   make(chan []byte, sendQueueCap),
+		closedCh: make(chan struct{}),
+		drainCh:  make(chan struct{}),
+		onInput:  onInput,
+		onClose:  onClose,
+		tel:      tel,
+	}
+	if tel != nil {
+		tel.AddWSConnections(1)
+	}
+	c.wg.Add(2)
+	go c.writePump()
+	go c.readPump()
+	return c
+}
+
+func (c *ClientConn) TrySend(frame ServerFrame) bool {
+	raw, err := json.Marshal(frame)
+	if err != nil {
+		return false
+	}
+	select {
+	case <-c.closedCh:
+		return false
+	case <-c.drainCh:
+		return false
+	default:
+	}
+	select {
+	case c.sendCh <- raw:
+		return true
+	default:
+		// Slow-consumer backpressure protection: drop stalled receiver rather than blocking Room ticks.
+		if c.tel != nil {
+			c.tel.RecordRoomSlowDrop()
+		}
+		c.Close("slow_consumer_backpressure")
+		return false
+	}
+}
+
+// GracefulClose signals writePump to flush already-queued frames (e.g. match_over)
+// and send a WebSocket close frame before closing the underlying socket.
+func (c *ClientConn) GracefulClose() {
+	c.drainOnce.Do(func() {
+		close(c.drainCh)
+	})
+}
+
+func (c *ClientConn) Close(reason string) {
+	_ = reason
+	c.closeOnce.Do(func() {
+		close(c.closedCh)
+		_ = c.ws.Close()
+		if c.tel != nil {
+			c.tel.AddWSConnections(-1)
+		}
+	})
+}
+
+func (c *ClientConn) Wait() { c.wg.Wait() }
+
+func (c *ClientConn) readPump() {
+	defer func() {
+		c.Close("")
+		if c.onClose != nil {
+			c.onClose(c)
+		}
+		c.wg.Done()
+	}()
+	c.ws.SetReadLimit(maxMessageSize)
+	_ = c.ws.SetReadDeadline(time.Now().Add(pongWait))
+	c.ws.SetPongHandler(func(string) error {
+		return c.ws.SetReadDeadline(time.Now().Add(pongWait))
+	})
+	for {
+		_, data, err := c.ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		var frame ClientFrame
+		if json.Unmarshal(data, &frame) != nil {
+			continue
+		}
+		if c.onInput != nil {
+			c.onInput(frame)
+		}
+	}
+}
+
+func (c *ClientConn) writePump() {
+	ticker := time.NewTicker(pingPeriod)
+	defer func() {
+		ticker.Stop()
+		c.Close("")
+		c.wg.Done()
+	}()
+	for {
+		select {
+		case <-c.closedCh:
+			return
+		case <-c.drainCh:
+			for {
+				select {
+				case msg := <-c.sendCh:
+					_ = c.ws.SetWriteDeadline(time.Now().Add(writeWait))
+					if err := c.ws.WriteMessage(websocket.TextMessage, msg); err != nil {
+						return
+					}
+				default:
+					_ = c.ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "room_closed"), time.Now().Add(writeWait))
+					return
+				}
+			}
+		case msg := <-c.sendCh:
+			_ = c.ws.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := c.ws.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		case <-ticker.C:
+			_ = c.ws.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := c.ws.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		}
+	}
+}

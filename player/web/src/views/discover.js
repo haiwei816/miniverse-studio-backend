@@ -30,7 +30,10 @@ export const DiscoverView = defineComponent({
         <h1>今天，去哪个世界？<span class="heading-star">✦</span></h1>
         <p>发现新的乐趣，也遇见熟悉的伙伴。</p>
       </div>
-      <span class="edition">探索版 <span>01</span></span>
+      <div class="edition-actions">
+        <a class="text-button" href="/games/arena/" target="_blank" rel="noopener">实时竞技场 Arena (WS 20Hz) ↗</a>
+        <span class="edition">探索版 <span>01</span></span>
+      </div>
     </div>
 
     <section v-if="session && recent.length" class="recent-section">

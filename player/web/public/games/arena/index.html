@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MiniVerse Real-Time Arena · 20Hz Authoritative Demo</title>
+  <link rel="stylesheet" href="/games/common.css">
+  <style>
+    .arena-wrap { display: grid; grid-template-columns: 620px 1fr; gap: 20px; align-items: start; }
+    @media (max-width: 980px) { .arena-wrap { grid-template-columns: 1fr; } }
+    #arenaCanvas {
+      width: 600px; height: 600px; max-width: 100%; background: #0f172a;
+      border-radius: 14px; border: 2px solid #334155; display: block;
+    }
+    .hud-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 12px 0; }
+    .hud-card { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px; }
+    .hud-card small { display: block; color: #64748b; font-size: 12px; }
+    .hud-card strong { font-size: 16px; color: #0f172a; word-break: break-all; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    .log-box {
+      background: #0f172a; color: #cbd5e1; border-radius: 10px; padding: 10px;
+      font-family: ui-monospace, monospace; font-size: 12px; height: 180px; overflow-y: auto;
+    }
+  </style>
+</head>
+<body>
+  <main class="game-layout">
+    <header class="game-top">
+      <div>
+        <div class="eyebrow">MINIVERSE · REAL-TIME RUNTIME (20Hz AUTHORITATIVE + WS RECONNECT)</div>
+        <h1>星光竞技场 · Arena-v1</h1>
+        <p class="sub">WASD / 方向键移动，空格冲刺（20 tick 冷却）。支持断线重连 <code>last_seq</code> 增量追帧。</p>
+      </div>
+      <div class="status" id="status" role="status">未连接</div>
+    </header>
+
+    <div class="arena-wrap">
+      <section class="panel">
+        <div class="btn-row">
+          <button id="btnSolo">快速单局（立即开房）</button>
+          <button id="btnMatch" class="secondary">2人匹配（再开一个标签页）</button>
+          <button id="btnDisconnect" class="secondary" disabled>模拟断线 1.5s 重连</button>
+          <button id="btnSpeedHack" class="secondary" disabled>发送作弊大步长测试</button>
+        </div>
+        <canvas id="arenaCanvas" width="600" height="600"></canvas>
+      </section>
+
+      <aside class="panel">
+        <div class="eyebrow">LIVE TELEMETRY &amp; RECOVERY HUD</div>
+        <div class="hud-grid">
+          <div class="hud-card"><small>Room / Match</small><strong id="hudRoom">-</strong></div>
+          <div class="hud-card"><small>Authoritative Seq</small><strong id="hudSeq">0</strong></div>
+          <div class="hud-card"><small>Recovery Mode</small><strong id="hudRecovery">-</strong></div>
+          <div class="hud-card"><small>WS RTT (ms)</small><strong id="hudRtt">-</strong></div>
+        </div>
+        <h3>计分板</h3>
+        <ul id="scoreboard" style="padding-left:18px;margin:8px 0 14px;"></ul>
+        <h3>事件日志</h3>
+        <div class="log-box" id="logBox"></div>
+      </aside>
+    </div>
+  </main>
+  <script src="/games/arena/game.js"></script>
+</body>
+</html>

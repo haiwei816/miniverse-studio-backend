@@ -1,6 +1,8 @@
 package httpserver
 
 import (
+	"bufio"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -39,5 +41,38 @@ func TestTraceparentPropagation(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if gotTraceID != "4bf92f3577b34da6a3ce929d0e0e4736" || w.Header().Get("X-Trace-ID") != gotTraceID {
 		t.Fatalf("expected trace id preserved, got ctx=%q header=%q", gotTraceID, w.Header().Get("X-Trace-ID"))
+	}
+}
+
+type hijackRecorder struct {
+	*httptest.ResponseRecorder
+	hijacked bool
+}
+
+func (h *hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h.hijacked = true
+	c1, c2 := net.Pipe()
+	_ = c2.Close()
+	return c1, bufio.NewReadWriter(bufio.NewReader(c1), bufio.NewWriter(c1)), nil
+}
+
+func TestStatusWriterImplementsHijacker(t *testing.T) {
+	rec := &hijackRecorder{ResponseRecorder: httptest.NewRecorder()}
+	var gotHijack bool
+	h := Logging(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Fatal("expected http.Hijacker on wrapped ResponseWriter")
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Fatalf("hijack failed: %v", err)
+		}
+		_ = conn.Close()
+		gotHijack = true
+	}))
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/realtime/ws", nil))
+	if !gotHijack || !rec.hijacked {
+		t.Fatal("expected Hijack to delegate to underlying ResponseWriter")
 	}
 }

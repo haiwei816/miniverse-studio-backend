@@ -105,4 +105,11 @@ func TestPolicy_RemediationBatchGuardrails(t *testing.T) {
 	if ok, reason := CheckToolPolicy("propose_remediation_batch", json.RawMessage(`{"game_id":"sky-island","cohort_id":"coh-1","actions":[{"type":"save_rollback","slot":"main","rollback_steps":1}],"dry_run_summary":{"total_players":600},"canary_size":5,"reason":"rollback leak with canary"}`)); !ok {
 		t.Fatalf("expected valid remediation proposal to pass, got reason=%q", reason)
 	}
+	// 6. Instance drain requires non-empty reason
+	if ok, reason := CheckToolPolicy("propose_instance_drain", json.RawMessage(`{"game_id":"sky-island","instance_id":"rt-1","reason":"no"}`)); ok || reason != "policy_reason_required" {
+		t.Fatalf("expected policy_reason_required for drain, got ok=%v reason=%q", ok, reason)
+	}
+	if ok, reason := CheckToolPolicy("propose_instance_drain", json.RawMessage(`{"game_id":"sky-island","instance_id":"rt-1","reason":"rolling upgrade drain"}`)); !ok {
+		t.Fatalf("expected valid drain proposal to pass, got reason=%q", reason)
+	}
 }

@@ -189,6 +189,19 @@ func TestMCPExplainRewardIssueAndControlledProposal(t *testing.T) {
 	}
 }
 
+type fakeRealtimePort struct {
+	drained []string
+}
+
+func (f *fakeRealtimePort) InspectRealtime(_ context.Context, gameID string) map[string]any {
+	return map[string]any{"instance_id": "rt-api-1", "state": "Running", "game_id": gameID, "rooms": []any{}}
+}
+
+func (f *fakeRealtimePort) RequestInstanceDrain(_ context.Context, instanceID, _ string) error {
+	f.drained = append(f.drained, instanceID)
+	return nil
+}
+
 func TestMCPRemediationToolsRBACAndValidation(t *testing.T) {
 	fSupport := &mcpFixture{role: "support", allowedGames: map[string]bool{"sky-island": true}}
 	dbSupport := sql.OpenDB(fSupport)
@@ -211,8 +224,14 @@ func TestMCPRemediationToolsRBACAndValidation(t *testing.T) {
 	dbOp := sql.OpenDB(fOp)
 	defer dbOp.Close()
 	aiOp := New(gamebackend.New(dbOp, true), OpsAgentInitConfig{})
+	aiOp.Realtime = &fakeRealtimePort{}
 	muxOp := http.NewServeMux()
 	aiOp.mcpRoutes(muxOp)
+
+	rtInspect := callMCPHTTP(muxOp, "tok", `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"inspect_realtime_rooms","arguments":{"game_id":"sky-island"}}}`)
+	if rtInspect.Code != 200 || !strings.Contains(rtInspect.Body.String(), `"rt-api-1"`) {
+		t.Fatalf("expected inspect_realtime_rooms output, got %s", rtInspect.Body.String())
+	}
 
 	noCohort := callMCPHTTP(muxOp, "tok", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"propose_remediation_batch","arguments":{"game_id":"sky-island","players":["p1"],"actions":[{"type":"inventory_clawback","item":"wood","amount":5}],"dry_run_summary":{"total_players":1},"reason":"test"}}}`)
 	if !strings.Contains(noCohort.Body.String(), "cohort_grounding_required") || fOp.requestsCreated != 0 {
@@ -227,5 +246,10 @@ func TestMCPRemediationToolsRBACAndValidation(t *testing.T) {
 	freezeRec := callMCPHTTP(muxOp, "tok", `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"propose_player_freeze","arguments":{"game_id":"sky-island","player_id":"p1","reason":"anomaly spike"}}}`)
 	if freezeRec.Code != 200 || !strings.Contains(freezeRec.Body.String(), `"requires_human_approval":true`) || fOp.lastCreatedKind != "player_ban" {
 		t.Fatalf("expected propose_player_freeze to create pending player_ban, got %s", freezeRec.Body.String())
+	}
+
+	drainRec := callMCPHTTP(muxOp, "tok", `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"propose_instance_drain","arguments":{"game_id":"sky-island","instance_id":"rt-api-1","reason":"scheduled drain"}}}`)
+	if drainRec.Code != 200 || !strings.Contains(drainRec.Body.String(), `"requires_human_approval":true`) || fOp.lastCreatedKind != "instance_drain" {
+		t.Fatalf("expected propose_instance_drain to create pending instance_drain, got %s", drainRec.Body.String())
 	}
 }

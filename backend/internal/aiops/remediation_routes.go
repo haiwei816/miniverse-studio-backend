@@ -25,6 +25,39 @@ func (s *Service) registerRemediationHooks() {
 		ApproveTx:   s.approveRemediationUndoTx,
 		AfterCommit: func(_ context.Context, _ string, _ json.RawMessage) { s.Backend.WakeOutbox() },
 	})
+	s.Backend.RegisterRequestKind("instance_drain", gamebackend.CustomRequestHandler{
+		Validate:  s.validateInstanceDrainRequest,
+		ApproveTx: s.approveInstanceDrainTx,
+		AfterCommit: func(ctx context.Context, _ string, raw json.RawMessage) {
+			if s.Realtime == nil {
+				return
+			}
+			var req struct {
+				InstanceID string `json:"instance_id"`
+				Reason     string `json:"reason"`
+			}
+			if json.Unmarshal(raw, &req) == nil {
+				_ = s.Realtime.RequestInstanceDrain(ctx, req.InstanceID, req.Reason)
+			}
+		},
+	})
+}
+
+func (s *Service) validateInstanceDrainRequest(_ context.Context, _ string, raw json.RawMessage) error {
+	var req struct {
+		InstanceID string `json:"instance_id"`
+		Reason     string `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil || len(strings.TrimSpace(req.Reason)) < 3 {
+		return gamebackend.Bad(400, "invalid_instance_drain")
+	}
+	return nil
+}
+
+func (s *Service) approveInstanceDrainTx(ctx context.Context, tx *sql.Tx, gm gamebackend.GM, _ string, reason string, raw json.RawMessage) error {
+	var req map[string]any
+	_ = json.Unmarshal(raw, &req)
+	return s.Backend.AuditCtx(ctx, tx, gm, "approve_instance_drain", reason, req)
 }
 
 func (s *Service) validateRemediationBatchRequest(ctx context.Context, gameID string, raw json.RawMessage) error {

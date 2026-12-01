@@ -235,6 +235,9 @@ func (s *Service) AuthorizeGM(r *http.Request, permission string) (GM, error) {
 func (s *Service) AuthorizeGMGame(ctx context.Context, a GM, game, permission string) (GM, error) {
 	return s.authorizeGMGame(ctx, a, game, permission)
 }
+func (s *Service) ScopePlayer(r *http.Request) (string, string, error) {
+	return s.scope(r)
+}
 func (s *Service) AllowRequest(host string, now time.Time) bool { return s.allowRequest(host, now) }
 func (s *Service) ClientIP(r *http.Request) string              { return clientIP(r, s.TrustedProxies) }
 func (s *Service) Transaction(ctx context.Context, fn func(*sql.Tx) error) error {

@@ -48,10 +48,11 @@ jobs:
           go build -trimpath -o ../work/backend-linux-amd64/api ./cmd/api
           go build -trimpath -o ../work/backend-linux-amd64/migrate ./cmd/migrate
           go build -trimpath -o ../work/backend-linux-amd64/mcp ./cmd/mcp
+          go build -trimpath -o ../work/backend-linux-amd64/roomserver ./cmd/roomserver
           cp -r migrations ../work/backend-linux-amd64/
           printf '%s\n' "$GITHUB_SHA" > ../work/backend-linux-amd64/COMMIT
           cd ../work/backend-linux-amd64
-          sha256sum api migrate mcp migrations/*.sql COMMIT > SHA256SUMS
+          sha256sum api migrate mcp roomserver migrations/*.sql COMMIT > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: backend-linux-amd64-${{ github.sha }}

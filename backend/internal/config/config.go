@@ -32,6 +32,9 @@ type Config struct {
 	MetricsBearerToken    string
 	RedisAddr             string
 	KafkaBrokers          []string
+	RealtimeTicketSecret  string
+	RealtimeInternalSec   string
+	RealtimeInstanceID    string
 }
 
 func (c Config) IsSandbox() bool {
@@ -126,6 +129,15 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 				cfg.KafkaBrokers = append(cfg.KafkaBrokers, trimmed)
 			}
 		}
+	}
+	if secret, ok := lookup("REALTIME_TICKET_SECRET"); ok && strings.TrimSpace(secret) != "" {
+		cfg.RealtimeTicketSecret = strings.TrimSpace(secret)
+	}
+	if sec, ok := lookup("REALTIME_INTERNAL_SECRET"); ok && strings.TrimSpace(sec) != "" {
+		cfg.RealtimeInternalSec = strings.TrimSpace(sec)
+	}
+	if instID, ok := lookup("REALTIME_INSTANCE_ID"); ok && strings.TrimSpace(instID) != "" {
+		cfg.RealtimeInstanceID = strings.TrimSpace(instID)
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err

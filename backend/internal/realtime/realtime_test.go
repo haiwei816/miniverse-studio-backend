@@ -1,0 +1,320 @@
+package realtime
+
+import (
+	"context"
+	"encoding/json"
+	"miniverse/backend/internal/telemetry"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"go.uber.org/goleak"
+)
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m, goleak.IgnoreTopFunction("time.Sleep"))
+}
+
+type fakeSettler struct {
+	mu   sync.Mutex
+	reqs []SettlementRequest
+	ch   chan SettlementRequest
+}
+
+func newFakeSettler() *fakeSettler {
+	return &fakeSettler{ch: make(chan SettlementRequest, 8)}
+}
+
+func (f *fakeSettler) Settle(_ context.Context, req SettlementRequest) error {
+	f.mu.Lock()
+	f.reqs = append(f.reqs, req)
+	f.mu.Unlock()
+	select {
+	case f.ch <- req:
+	default:
+	}
+	return nil
+}
+
+func TestArenaStateDeterministicSpeedClampAndDash(t *testing.T) {
+	a1 := NewArenaState(12345, []string{"p1", "p2"}, 12)
+	a2 := NewArenaState(12345, []string{"p1", "p2"}, 12)
+
+	for tick := 0; tick < 12; tick++ {
+		if tick == 0 {
+			// p1 attempts speed-hack DX=500 without dash; must clamp to NormalMaxStep (10).
+			a1.QueueInput("p1", PlayerInputCmd{DX: 500, DY: -300, Dash: false})
+			a2.QueueInput("p1", PlayerInputCmd{DX: 500, DY: -300, Dash: false})
+		} else if tick == 1 {
+			// p1 activates legal dash -> DashMaxStep (25) allowed once per 20 ticks.
+			a1.QueueInput("p1", PlayerInputCmd{DX: 25, DY: 0, Dash: true})
+			a2.QueueInput("p1", PlayerInputCmd{DX: 25, DY: 0, Dash: true})
+		} else if tick == 2 {
+			// p1 tries dash again on cooldown -> rejected & counted as suspicious, clamped to 10.
+			a1.QueueInput("p1", PlayerInputCmd{DX: 25, DY: 0, Dash: true})
+			a2.QueueInput("p1", PlayerInputCmd{DX: 25, DY: 0, Dash: true})
+		}
+		a1.StepTick()
+		a2.StepTick()
+	}
+
+	if a1.StateHash != a2.StateHash {
+		t.Fatalf("state hash mismatch: %x vs %x", a1.StateHash, a2.StateHash)
+	}
+	if a1.SuspiciousInputs != 3 { // tick 0 (speed), tick 2 (cooldown + speed)
+		t.Fatalf("expected 3 suspicious input flags, got %d", a1.SuspiciousInputs)
+	}
+	// Spawn x=150 + tick0(10) + tick1(25) + tick2(10) = 195; y=150 + tick0(-10) = 140
+	if a1.Players[0].X != 195 || a1.Players[0].Y != 140 {
+		t.Fatalf("unexpected p1 position (%d,%d), want (195,140)", a1.Players[0].X, a1.Players[0].Y)
+	}
+}
+
+func TestWSDeltaCatchupAndSnapshotFallback(t *testing.T) {
+	tel := telemetry.New()
+	settler := newFakeSettler()
+	svc := New(ServiceConfig{
+		Settler:      settler,
+		Telemetry:    tel,
+		InstanceID:   "rt-test-1",
+		TicketSecret: []byte("test-secret-32-bytes-long-abcdef"),
+		TickInterval: 20 * time.Millisecond,
+		Sandbox:      true,
+	})
+	defer svc.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/realtime/ws", svc.handleWS)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	resp, err := svc.matchmaker.CreateRoom(context.Background(), CreateRoomRequest{
+		GameID:    "sky-island",
+		CreatorID: "p1",
+		Players:   []string{"p1", "p2"},
+		MaxTicks:  40,
+		Seed:      777,
+	})
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/realtime/ws"
+
+	// Connect p1, read initial welcome + 3 deltas, disconnect at seq S.
+	c1, _, err := websocket.DefaultDialer.Dial(wsURL+"?ticket="+resp.Ticket, nil)
+	if err != nil {
+		t.Fatalf("dial p1: %v", err)
+	}
+	firstWelcome := readServerFrame(t, c1)
+	if firstWelcome.Type != "welcome" || firstWelcome.RecoveryMode != "fresh" {
+		t.Fatalf("unexpected initial welcome: %+v", firstWelcome)
+	}
+	var lastSeq uint64
+	for i := 0; i < 4; i++ {
+		f := readServerFrame(t, c1)
+		if f.Type == "tick_delta" {
+			lastSeq = f.Seq
+		}
+	}
+	_ = c1.Close()
+
+	// Wait a few ticks (~120ms = ~6 ticks) so missed frames stay inside DeltaRing(128).
+	time.Sleep(120 * time.Millisecond)
+
+	c1Re, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("redial p1: %v", err)
+	}
+	defer c1Re.Close()
+	if err := c1Re.WriteJSON(ClientFrame{Type: "hello", Ticket: resp.Ticket, LastSeq: lastSeq}); err != nil {
+		t.Fatalf("send hello: %v", err)
+	}
+	reWelcome := readServerFrame(t, c1Re)
+	if reWelcome.Type != "welcome" || reWelcome.RecoveryMode != "delta_catchup" {
+		t.Fatalf("expected delta_catchup, got mode=%q frame=%+v", reWelcome.RecoveryMode, reWelcome)
+	}
+	if len(reWelcome.MissedFrames) == 0 || reWelcome.MissedFrames[0].Seq != lastSeq+1 {
+		t.Fatalf("expected missed frames starting at %d, got %+v", lastSeq+1, reWelcome.MissedFrames)
+	}
+
+	// Test snapshot_fallback directly on DeltaRing overflow when client asks for an ancient seq.
+	rm, _ := svc.registry.GetRoom(resp.RoomID)
+	rm.ring = NewDeltaRing(2)
+	rm.ring.Push(TickDeltaView{Seq: 100})
+	rm.ring.Push(TickDeltaView{Seq: 101})
+	if _, ok := rm.ring.CatchUp(5); ok {
+		t.Fatal("expected CatchUp miss on truncated ring")
+	}
+
+	// Wait for match settlement cleanly so no room goroutine leaks.
+	select {
+	case req := <-settler.ch:
+		if req.MatchID != resp.MatchID || req.TickCount != 40 {
+			t.Fatalf("unexpected settlement: %+v", req)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for match settlement")
+	}
+	rm.Wait()
+	_ = c1Re.Close()
+	time.Sleep(30 * time.Millisecond)
+}
+
+func TestSlowConsumerDroppedWithoutBlockingHealthyClient(t *testing.T) {
+	tel := telemetry.New()
+	settler := newFakeSettler()
+	var closed atomic.Int32
+	rm := NewRoom(RoomConfig{
+		RoomID:       "rm_slow",
+		MatchID:      "mt_slow",
+		GameID:       "sky-island",
+		InstanceID:   "rt-1",
+		Seed:         42,
+		MaxTicks:     90, // > sendQueueCap (64) so unread client overflows
+		TickInterval: 2 * time.Millisecond,
+		Players:      []string{"fast", "slow"},
+		Settler:      settler,
+		Telemetry:    tel,
+		OnClosed:     func(string) { closed.Store(1) },
+	})
+
+	// Spin up an echo-less WS server solely to obtain valid *websocket.Conn pairs.
+	conns := make(chan *websocket.Conn, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		ws, err := up.Upgrade(w, r, nil)
+		if err == nil {
+			conns <- ws
+		}
+	}))
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	cliFast, _, _ := websocket.DefaultDialer.Dial(wsURL, nil)
+	srvFast := <-conns
+	cliSlow, _, _ := websocket.DefaultDialer.Dial(wsURL, nil)
+	srvSlow := <-conns
+	defer cliFast.Close()
+	defer cliSlow.Close()
+
+	fastConn := NewClientConn("fast", srvFast, tel, nil, func(c *ClientConn) { rm.Detach(c) })
+	// Simulate a peer whose writePump is blocked in a stalled TCP WriteMessage:
+	// sendCh (cap=1) fills on welcome, so the very next tick triggers slow-consumer drop.
+	slowConn := &ClientConn{
+		PlayerID: "slow",
+		ws:       srvSlow,
+		sendCh:   make(chan []byte, 1),
+		closedCh: make(chan struct{}),
+		drainCh:  make(chan struct{}),
+		onClose:  func(c *ClientConn) { rm.Detach(c) },
+		tel:      tel,
+	}
+	tel.AddWSConnections(1)
+	if err := rm.Attach(fastConn, 0); err != nil {
+		t.Fatalf("attach fast: %v", err)
+	}
+	if err := rm.Attach(slowConn, 0); err != nil {
+		t.Fatalf("attach slow: %v", err)
+	}
+
+	gotMatchOver := false
+	_ = cliFast.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		_, data, err := cliFast.ReadMessage()
+		if err != nil {
+			break
+		}
+		var f ServerFrame
+		if json.Unmarshal(data, &f) == nil && f.Type == "match_over" {
+			gotMatchOver = true
+			break
+		}
+	}
+	if !gotMatchOver {
+		t.Fatal("fast client did not receive match_over")
+	}
+
+	rm.Wait()
+	fastConn.Wait()
+	slowConn.Wait()
+
+	snap := tel.Snapshot(nil, 0, "")
+	if snap.RoomSlowClientDrops < 1 {
+		t.Fatalf("expected slow client drop >= 1, got %d", snap.RoomSlowClientDrops)
+	}
+	if closed.Load() != 1 {
+		t.Fatal("expected OnClosed callback to fire")
+	}
+}
+
+func TestBeginDrainRejectsNewRoomsAndWaitsForRunning(t *testing.T) {
+	settler := newFakeSettler()
+	svc := New(ServiceConfig{
+		Settler:      settler,
+		InstanceID:   "rt-drain",
+		TicketSecret: []byte("test-secret-32-bytes-long-abcdef"),
+		TickInterval: 10 * time.Millisecond,
+		Sandbox:      true,
+	})
+	defer svc.Close()
+
+	resp, err := svc.matchmaker.CreateRoom(context.Background(), CreateRoomRequest{
+		GameID:    "sky-island",
+		CreatorID: "p1",
+		MaxTicks:  15,
+		Seed:      99,
+	})
+	if err != nil {
+		t.Fatalf("CreateRoom before drain: %v", err)
+	}
+
+	drainDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		drainDone <- svc.BeginDrain(ctx)
+	}()
+
+	// Poll briefly until StateDraining is visible, then confirm new allocations fail cleanly.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && svc.Registry().State() != StateDraining {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, err := svc.matchmaker.CreateRoom(context.Background(), CreateRoomRequest{GameID: "sky-island", CreatorID: "p2"}); err != ErrInstanceDraining {
+		t.Fatalf("expected ErrInstanceDraining during drain, got %v", err)
+	}
+
+	if err := <-drainDone; err != nil {
+		t.Fatalf("BeginDrain returned error: %v", err)
+	}
+	if svc.Registry().State() != StateShutdown {
+		t.Fatalf("expected StateShutdown, got %s", svc.Registry().State())
+	}
+	select {
+	case req := <-settler.ch:
+		if req.MatchID != resp.MatchID {
+			t.Fatalf("settled wrong match: %+v", req)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected running room to settle before BeginDrain completed")
+	}
+}
+
+func readServerFrame(t *testing.T, ws *websocket.Conn) ServerFrame {
+	t.Helper()
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, data, err := ws.ReadMessage()
+	if err != nil {
+		t.Fatalf("ReadMessage: %v", err)
+	}
+	var f ServerFrame
+	if err := json.Unmarshal(data, &f); err != nil {
+		t.Fatalf("Unmarshal frame %s: %v", string(data), err)
+	}
+	return f
+}

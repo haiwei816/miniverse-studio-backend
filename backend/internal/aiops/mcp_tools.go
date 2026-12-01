@@ -63,6 +63,38 @@ func (s *Service) newMCPServer() *mcp.Server {
 
 func (s *Service) registerReadMCPTools(srv *mcp.Server) {
 	srv.RegisterTool(mcp.ToolSpec{
+		Name:        "inspect_realtime_rooms",
+		Description: "查询实时联机网关与房间调度节点（Real-Time Runtime）的实例状态（Running/Draining/Shutdown）、活跃房间数、当前 Tick 与 WS 延迟指标。",
+		ReadOnly:    true,
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"game_id": map[string]any{"type": "string", "description": "可选，按游戏 ID 过滤活跃房间"},
+			},
+		},
+	}, func(ctx context.Context, args json.RawMessage) (any, error) {
+		gm, ok := mcpGMFromCtx(ctx)
+		if !ok {
+			return nil, gamebackend.Bad(401, "gm_unauthorized")
+		}
+		var b struct {
+			GameID string `json:"game_id"`
+		}
+		if err := json.Unmarshal(args, &b); err != nil {
+			return nil, gamebackend.Bad(400, "invalid_arguments")
+		}
+		if strings.TrimSpace(b.GameID) != "" {
+			if _, err := s.Backend.AuthorizeGMGame(ctx, gm, b.GameID, "read"); err != nil {
+				return nil, err
+			}
+		}
+		if s.Realtime == nil {
+			return map[string]any{"enabled": false, "rooms": []any{}, "instances": []any{}}, nil
+		}
+		return s.Realtime.InspectRealtime(ctx, strings.TrimSpace(b.GameID)), nil
+	})
+
+	srv.RegisterTool(mcp.ToolSpec{
 		Name:        "inspect_service_health",
 		Description: "检查 API、MySQL 数据库连接池、迁移版本、近 5 分钟请求/错误率/P95 延迟、死锁重试、限流与 C++ RuleCore 实时连通性。",
 		ReadOnly:    true,
@@ -732,6 +764,60 @@ func (s *Service) registerWriteMCPTools(srv *mcp.Server) {
 		}
 		return map[string]any{
 			"request_id": createdID, "kind": "player_ban", "state": "pending",
+			"creator": authGM.ID, "requires_human_approval": true,
+		}, nil
+	})
+
+	srv.RegisterTool(mcp.ToolSpec{
+		Name:        "propose_instance_drain",
+		Description: "受控写操作：创建一笔状态为 pending 的“摘流实时房服实例（Draining）”审批单，停止分配新房间并等待运行中房间自然结算，必须经人类 reviewer 批准后生效。",
+		ReadOnly:    false,
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"game_id", "instance_id", "reason"},
+			"properties": map[string]any{
+				"game_id":     map[string]any{"type": "string"},
+				"instance_id": map[string]any{"type": "string"},
+				"reason":      map[string]any{"type": "string", "minLength": 3, "maxLength": 240},
+				"request_id":  map[string]any{"type": "string"},
+			},
+		},
+	}, func(ctx context.Context, args json.RawMessage) (any, error) {
+		gm, ok := mcpGMFromCtx(ctx)
+		if !ok {
+			return nil, gamebackend.Bad(401, "gm_unauthorized")
+		}
+		var b struct {
+			GameID     string `json:"game_id"`
+			InstanceID string `json:"instance_id"`
+			Reason     string `json:"reason"`
+			RequestID  string `json:"request_id"`
+		}
+		if err := json.Unmarshal(args, &b); err != nil || strings.TrimSpace(b.GameID) == "" || strings.TrimSpace(b.InstanceID) == "" {
+			return nil, gamebackend.Bad(400, "invalid_arguments")
+		}
+		authGM, err := s.Backend.AuthorizeGMGame(ctx, gm, b.GameID, "write")
+		if err != nil {
+			return nil, err
+		}
+		reason, err := sanitizeAIReason("[AI-MCP]", b.Reason)
+		if err != nil {
+			return nil, err
+		}
+		reqID := strings.TrimSpace(b.RequestID)
+		if reqID == "" {
+			reqID = "mcp-drain-" + gamebackend.RandomHex()[:16]
+		}
+		payload, _ := json.Marshal(map[string]string{
+			"instance_id": strings.TrimSpace(b.InstanceID),
+			"reason":      reason,
+		})
+		createdID, err := s.Backend.CreateGMRequest(ctx, authGM, reqID, "instance_drain", reason, payload)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"request_id": createdID, "kind": "instance_drain", "state": "pending",
 			"creator": authGM.ID, "requires_human_approval": true,
 		}, nil
 	})

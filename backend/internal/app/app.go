@@ -16,6 +16,7 @@ import (
 	"miniverse/backend/internal/config"
 	"miniverse/backend/internal/gamebackend"
 	"miniverse/backend/internal/httpserver"
+	"miniverse/backend/internal/realtime"
 )
 
 func Run(cfg config.Config) error {
@@ -61,8 +62,23 @@ func Run(cfg config.Config) error {
 	if err := svc.Initialize(); err != nil {
 		return err
 	}
+	instID := cfg.RealtimeInstanceID
+	if instID == "" {
+		instID = "rt-api-1"
+	}
+	rtSvc := realtime.New(realtime.ServiceConfig{
+		GameBackend:    svc,
+		InstanceID:     instID,
+		TicketSecret:   []byte(cfg.RealtimeTicketSecret),
+		InternalSecret: cfg.RealtimeInternalSec,
+		Sandbox:        cfg.IsSandbox(),
+	})
+	defer rtSvc.Close()
+	aiSvc.Realtime = rtSvc
+
 	svc.Routes(mux)
 	aiSvc.Routes(mux)
+	rtSvc.MountAPIRoutes(mux)
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 		defer cancel()

@@ -90,6 +90,12 @@ type Snapshot struct {
 	RuleCoreCircuitOpens int64          `json:"rulecore_circuit_opens"`
 	OutboxDispatched     int64          `json:"outbox_dispatched"`
 	OutboxDLQ            int64          `json:"outbox_dlq"`
+	WSConnectionsActive  int64          `json:"ws_connections_active"`
+	RoomsActive          int64          `json:"rooms_active"`
+	RoomTickP99MS        int64          `json:"room_tick_p99_ms"`
+	RoomSlowClientDrops  int64          `json:"room_slow_client_drops"`
+	RoomReconnectsTotal  int64          `json:"room_reconnects_total"`
+	MatchesSettledTotal  int64          `json:"matches_settled_total"`
 	RuleCoreAddr         string         `json:"rulecore_addr"`
 	RuleCoreCalls       int64          `json:"rulecore_calls"`
 	RuleCoreErrors      int64          `json:"rulecore_errors"`
@@ -122,6 +128,12 @@ type Recorder struct {
 	ruleCoreCircuitOpens atomic.Int64
 	outboxDispatched     atomic.Int64
 	outboxDLQ            atomic.Int64
+	wsConnectionsActive  atomic.Int64
+	roomsActive          atomic.Int64
+	roomTickP99MS        atomic.Int64
+	roomSlowClientDrops  atomic.Int64
+	roomReconnectsTotal  atomic.Int64
+	matchesSettledTotal  atomic.Int64
 
 	ruleCoreCalls  atomic.Int64
 	ruleCoreErrors atomic.Int64
@@ -303,6 +315,42 @@ func (r *Recorder) RecordOutboxDLQ() {
 	}
 }
 
+func (r *Recorder) AddWSConnections(delta int64) {
+	if r != nil {
+		r.wsConnectionsActive.Add(delta)
+	}
+}
+
+func (r *Recorder) AddRoomsActive(delta int64) {
+	if r != nil {
+		r.roomsActive.Add(delta)
+	}
+}
+
+func (r *Recorder) RecordRoomTickP99(ms int64) {
+	if r != nil && ms >= 0 {
+		r.roomTickP99MS.Store(ms)
+	}
+}
+
+func (r *Recorder) RecordRoomSlowDrop() {
+	if r != nil {
+		r.roomSlowClientDrops.Add(1)
+	}
+}
+
+func (r *Recorder) RecordRoomReconnect() {
+	if r != nil {
+		r.roomReconnectsTotal.Add(1)
+	}
+}
+
+func (r *Recorder) RecordMatchSettled() {
+	if r != nil {
+		r.matchesSettledTotal.Add(1)
+	}
+}
+
 // RecordRuleCore records the result and latency of a RuleCore gRPC call or health probe.
 func (r *Recorder) RecordRuleCore(ok bool, latency time.Duration, errCode string) {
 	if r == nil {
@@ -397,6 +445,12 @@ func (r *Recorder) Snapshot(db *sql.DB, schemaVersion int, ruleCoreAddr string) 
 		RuleCoreCircuitOpens: r.ruleCoreCircuitOpens.Load(),
 		OutboxDispatched:     r.outboxDispatched.Load(),
 		OutboxDLQ:            r.outboxDLQ.Load(),
+		WSConnectionsActive:  r.wsConnectionsActive.Load(),
+		RoomsActive:          r.roomsActive.Load(),
+		RoomTickP99MS:        r.roomTickP99MS.Load(),
+		RoomSlowClientDrops:  r.roomSlowClientDrops.Load(),
+		RoomReconnectsTotal:  r.roomReconnectsTotal.Load(),
+		MatchesSettledTotal:  r.matchesSettledTotal.Load(),
 		RuleCoreAddr:         ruleCoreAddr,
 		RuleCoreCalls:   r.ruleCoreCalls.Load(),
 		RuleCoreErrors:  r.ruleCoreErrors.Load(),
@@ -520,6 +574,12 @@ func PrometheusText(snap Snapshot) string {
 	writeCounter("miniverse_rulecore_circuit_opens_total", "Total RuleCore gRPC fast-fail rejections due to open circuit breaker", snap.RuleCoreCircuitOpens)
 	writeCounter("miniverse_outbox_dispatched_total", "Total transactional outbox events dispatched to Kafka", snap.OutboxDispatched)
 	writeCounter("miniverse_outbox_dlq_total", "Total outbox/consumer messages routed to DLQ", snap.OutboxDLQ)
+	writeGauge("miniverse_ws_connections_active", "Current active real-time WebSocket connections", snap.WSConnectionsActive)
+	writeGauge("miniverse_rooms_active", "Current active real-time rooms", snap.RoomsActive)
+	writeGauge("miniverse_room_tick_p99_ms", "Latest room actor tick P99 execution duration in ms", snap.RoomTickP99MS)
+	writeCounter("miniverse_room_slow_drops_total", "Total slow WebSocket clients disconnected due to send buffer saturation", snap.RoomSlowClientDrops)
+	writeCounter("miniverse_room_reconnects_total", "Total successful real-time room session recoveries", snap.RoomReconnectsTotal)
+	writeCounter("miniverse_matches_settled_total", "Total real-time matches idempotently settled", snap.MatchesSettledTotal)
 	writeCounter("miniverse_rulecore_calls_total", "Total RuleCore gRPC calls and probes", snap.RuleCoreCalls)
 	writeCounter("miniverse_rulecore_errors_total", "Total failed RuleCore gRPC calls and probes", snap.RuleCoreErrors)
 	writeGauge("miniverse_schema_version", "Expected database migration schema version", snap.SchemaVersion)

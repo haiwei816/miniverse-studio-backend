@@ -64,7 +64,7 @@ func CheckToolPolicy(toolName string, rawArgs []byte) (bool, string) {
 		if len(strings.TrimSpace(p.Reason)) < 3 {
 			return false, "policy_reason_required"
 		}
-	case "propose_player_freeze":
+	case "propose_player_freeze", "propose_instance_drain":
 		var p struct {
 			Reason string `json:"reason"`
 		}
