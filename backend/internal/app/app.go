@@ -12,9 +12,10 @@ import (
 	"syscall"
 	"time"
 
+	"miniverse/backend/internal/aiops"
 	"miniverse/backend/internal/config"
+	"miniverse/backend/internal/gamebackend"
 	"miniverse/backend/internal/httpserver"
-	"miniverse/backend/internal/service"
 )
 
 func Run(cfg config.Config) error {
@@ -35,27 +36,33 @@ func Run(cfg config.Config) error {
 	router := httpserver.NewRouter()
 	mux := http.NewServeMux()
 	mux.Handle("/", router)
-	svc := service.New(db, cfg.IsSandbox())
+	svc := gamebackend.New(db, cfg.IsSandbox())
 	svc.TrustedProxies = cfg.TrustedProxies
 	svc.RuleCoreAddr = cfg.RuleCoreAddr
 	svc.SandboxPlatformSecret = cfg.SandboxPlatformSecret
 	svc.CompanionChatURL = cfg.CompanionChatURL
 	svc.CompanionAPIKey = cfg.CompanionAPIKey
 	svc.CompanionModel = cfg.CompanionModel
-	svc.OpsAgentProtocol = cfg.OpsAgentProtocol
-	svc.OpsAgentURL = cfg.OpsAgentURL
-	svc.OpsAgentAPIKey = cfg.OpsAgentAPIKey
-	svc.OpsAgentModel = cfg.OpsAgentModel
-	svc.OpsAgentSecretKey = cfg.OpsAgentSecretKey
 	svc.MetricsBearerToken = cfg.MetricsBearerToken
 	svc.RedisAddr = cfg.RedisAddr
 	svc.KafkaBrokers = cfg.KafkaBrokers
 	svc.PersistOpsEvents = true
 	defer svc.Close()
+
+	aiSvc := aiops.New(svc, aiops.OpsAgentInitConfig{
+		Protocol:  cfg.OpsAgentProtocol,
+		URL:       cfg.OpsAgentURL,
+		APIKey:    cfg.OpsAgentAPIKey,
+		Model:     cfg.OpsAgentModel,
+		SecretKey: cfg.OpsAgentSecretKey,
+	})
+	svc.OpsAgentConfigFn = aiSvc.OpsAgentConfig
+
 	if err := svc.Initialize(); err != nil {
 		return err
 	}
 	svc.Routes(mux)
+	aiSvc.Routes(mux)
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 		defer cancel()
