@@ -125,7 +125,7 @@ await api(`${base}/inventory/ledger?before=invalid`, 'GET', undefined, token, 40
 await api(`${base}/mail?limit=0`, 'GET', undefined, token, 400);
 await api(`${base}/mail?filter=invalid`, 'GET', undefined, token, 400);
 
-sql("INSERT IGNORE INTO items VALUES('sky-island','apple-fixture','Apple'),('sky-island','zebra-fixture','Zebra');");
+sql("INSERT IGNORE INTO items(game_id,id,name) VALUES('sky-island','apple-fixture','Apple'),('sky-island','zebra-fixture','Zebra');");
 const catalog = [];
 cursor = '';
 do {

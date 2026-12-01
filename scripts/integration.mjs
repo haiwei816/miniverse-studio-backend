@@ -34,7 +34,7 @@ for (const [, base, path] of targets) {
 }
 for (const suite of [
   'e2e', 'mail-inventory', 'mail-inventory-upgrade', 'player-platform',
-  'companion', 'witch-cauldron', 'ops-agent-mcp', 'domain-loops', 'remediation-workbench', 'migrations', 'production-boundary', 'flagship-2027', 'recovery',
+  'companion', 'witch-cauldron', 'ops-agent-mcp', 'domain-loops', 'remediation-workbench', 'realtime-runtime', 'migrations', 'production-boundary', 'flagship-2027', 'recovery',
 ]) {
   console.log(`Running ${suite}`);
   execFileSync(process.execPath, [`tests/${suite}.mjs`], {stdio: 'inherit', timeout: 300000});
