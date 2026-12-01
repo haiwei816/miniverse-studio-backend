@@ -12,5 +12,7 @@ player/web/public/games/witch-cauldron/runtime/
 .godot/
 *.log
 /work/
+/study-notes/
+/docs/verification/*.pprof
 admin/web/src-tauri/target/
 admin/web/src-tauri/gen/
