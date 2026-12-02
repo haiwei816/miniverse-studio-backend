@@ -1,94 +1,176 @@
 {
-  "generated_at": "2026-12-01T17:44:02+08:00",
+  "client_server_same_host": true,
+  "duration_seconds": 60,
+  "generated_at": "2026-12-02T11:56:24+08:00",
   "host_env": {
     "arch": "amd64",
     "go_version": "go1.27.4",
     "num_cpu": 8,
     "os": "windows",
-    "players": 160,
-    "rooms": 20
+    "players": 200,
+    "room_tiers": [
+      20,
+      100,
+      250
+    ]
   },
+  "note": "loopback RTT, not representative of WAN",
   "scenarios": [
     {
       "name": "leaderboard_zset_mixed_c32",
       "concurrency": 32,
-      "requests": 10952,
+      "requests": 105091,
       "errors": 0,
-      "status_2xx": 10952,
+      "status_2xx": 105091,
       "status_429": 0,
       "status_5xx": 0,
-      "duration_ms": 6014,
-      "rps": 1821.0158564889193,
-      "p50_ms": 14.8142,
-      "p95_ms": 34.6438,
-      "p99_ms": 49.2617
+      "duration_ms": 60000,
+      "rps": 1751.5166666666667,
+      "p50_ms": 15.5009,
+      "p95_ms": 35.929,
+      "p99_ms": 52.8543
     },
     {
       "name": "inventory_saves_tx_c24",
       "concurrency": 24,
-      "requests": 11508,
+      "requests": 133672,
       "errors": 0,
-      "status_2xx": 11508,
+      "status_2xx": 133672,
       "status_429": 0,
       "status_5xx": 0,
-      "duration_ms": 6011,
-      "rps": 1914.2996906030592,
-      "p50_ms": 8.0834,
-      "p95_ms": 30.7609,
-      "p99_ms": 43.7073
+      "duration_ms": 60000,
+      "rps": 2227.866666666667,
+      "p50_ms": 7.5756,
+      "p95_ms": 24.0225,
+      "p99_ms": 33.5371
+    },
+    {
+      "name": "saves_hotkey_conflict_c16",
+      "concurrency": 16,
+      "requests": 53615,
+      "errors": 10,
+      "status_2xx": 30033,
+      "status_409": 23572,
+      "status_429": 0,
+      "status_5xx": 10,
+      "duration_ms": 60000,
+      "rps": 893.5833333333334,
+      "p50_ms": 10.7986,
+      "p95_ms": 49.4551,
+      "p99_ms": 129.0056,
+      "detail": {
+        "conflict_rate_pct": 43.96530821598433,
+        "hot_players": 8,
+        "logical_ops_ok": 30033,
+        "logical_ops_total": 30095,
+        "retry_success_pct": 99.79398571191228
+      }
     },
     {
       "name": "aiops_remediation_dryrun_c8",
       "concurrency": 8,
-      "requests": 3538,
+      "requests": 41551,
       "errors": 0,
-      "status_2xx": 3538,
+      "status_2xx": 41551,
       "status_429": 0,
       "status_5xx": 0,
-      "duration_ms": 6010,
-      "rps": 588.6840842502431,
-      "p50_ms": 11.9221,
-      "p95_ms": 23.5254,
-      "p99_ms": 37.1242
+      "duration_ms": 60000,
+      "rps": 692.5166666666667,
+      "p50_ms": 11.0528,
+      "p95_ms": 15.5417,
+      "p99_ms": 22.2512
     },
     {
       "name": "realtime_ws_20rooms_80clients_20hz",
       "concurrency": 80,
-      "requests": 7632,
       "errors": 0,
       "status_2xx": 80,
       "status_429": 0,
       "status_5xx": 0,
-      "duration_ms": 3964,
-      "rps": 1925.0680382406492,
-      "p50_ms": 2,
-      "p95_ms": 7,
+      "duration_ms": 6040,
+      "tick_frames": 9580,
+      "pong_frames": 1840,
+      "tick_frames_per_sec": 1585.9196031797392,
+      "p50_ms": 1,
+      "p95_ms": 4,
       "p99_ms": 7,
       "detail": {
         "clients_settled": 80,
-        "server_overview": {
-          "instance_id": "rt-api-1",
-          "instances": [
-            {
-              "active_rooms": 20,
-              "instance_id": "rt-api-1",
-              "state": "Running",
-              "updated_at": 1796118233
-            }
-          ],
-          "metrics": {
-            "matches_settled_total": 20,
-            "room_reconnects_total": 0,
-            "room_slow_drops_total": 0,
-            "room_tick_p99_ms": 0,
-            "rooms_active": 0,
-            "ws_connections_active": 0
-          },
-          "rooms": [],
-          "state": "Running"
-        }
+        "completion_rate_pct": 100,
+        "expected_clients": 80,
+        "goroutines_post": 58,
+        "input_drops": 0,
+        "peak_goroutines": 239,
+        "peak_process_sys_bytes": 53303560,
+        "process_sys_bytes_post": 53303560,
+        "room_tick_max_us": 772,
+        "room_tick_p50_us": 34,
+        "room_tick_p99_us": 156,
+        "rooms": 20,
+        "slow_drops": 0
+      }
+    },
+    {
+      "name": "realtime_ws_100rooms_400clients_20hz",
+      "concurrency": 400,
+      "errors": 0,
+      "status_2xx": 400,
+      "status_429": 0,
+      "status_5xx": 0,
+      "duration_ms": 6285,
+      "tick_frames": 47590,
+      "pong_frames": 9200,
+      "tick_frames_per_sec": 7571.411463988806,
+      "p50_ms": 1,
+      "p95_ms": 4,
+      "p99_ms": 10,
+      "detail": {
+        "clients_settled": 400,
+        "completion_rate_pct": 100,
+        "expected_clients": 400,
+        "goroutines_post": 63,
+        "input_drops": 0,
+        "peak_goroutines": 972,
+        "peak_process_sys_bytes": 61954312,
+        "process_sys_bytes_post": 61954312,
+        "room_tick_max_us": 13660,
+        "room_tick_p50_us": 23,
+        "room_tick_p99_us": 329,
+        "rooms": 100,
+        "slow_drops": 0
+      }
+    },
+    {
+      "name": "realtime_ws_250rooms_1000clients_20hz",
+      "concurrency": 1000,
+      "errors": 0,
+      "status_2xx": 1000,
+      "status_429": 0,
+      "status_5xx": 0,
+      "duration_ms": 7364,
+      "tick_frames": 117324,
+      "pong_frames": 22921,
+      "tick_frames_per_sec": 15931.159964670747,
+      "p50_ms": 11,
+      "p95_ms": 133,
+      "p99_ms": 188,
+      "detail": {
+        "clients_settled": 1000,
+        "completion_rate_pct": 100,
+        "expected_clients": 1000,
+        "goroutines_post": 64,
+        "input_drops": 0,
+        "peak_goroutines": 2320,
+        "peak_process_sys_bytes": 110225688,
+        "process_sys_bytes_post": 110225688,
+        "room_tick_max_us": 32186,
+        "room_tick_p50_us": 20,
+        "room_tick_p99_us": 765,
+        "rooms": 250,
+        "slow_drops": 0
       }
     }
   ],
-  "target_url": "http://127.0.0.1:18080"
+  "target_url": "http://127.0.0.1:18080",
+  "warmup_seconds": 10
 }

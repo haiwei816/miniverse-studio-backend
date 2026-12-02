@@ -1,44 +1,39 @@
-# 性能压测与 AI 安全网关回归报告（实测数据）
+# MiniVerse 稳态性能压测报告（Steady-State Benchmark）
 
-> 测验日期：`2026-12-01`（原始结果：[bench-results.json](file:///d:/MVP/miniverse-studio-backend/docs/verification/bench-results.json) 与 [gateway-regression-eval.json](file:///d:/MVP/miniverse-studio-backend/docs/verification/gateway-regression-eval.json)）
-> 本报告所有吞吐与延迟均采自单机 Docker Desktop 本地沙盒容器集群，仅用于工程基线验证与瓶颈识别，不代表公网多节点生产 SLA。
+- **测试环境**：Windows 11 (`amd64`, 8 vCPU) 本地 Docker Compose 容器栈（MySQL 8.4 + Redis 7.4 + Go 1.27.4 API 容器）
+- **网络拓扑说明**：`client_server_same_host = true` — **loopback RTT, not representative of WAN**（压测客户端与服务端位于同一宿主机，`X-Forwarded-For` 经临时开启的 `TRUSTED_PROXIES=0.0.0.0/0` 隔离每个 worker IP 限流桶；压测完成后容器已恢复默认空 `TRUSTED_PROXIES`）。
+- **测量规范**：所有 HTTP 场景均先执行 **10s 预热（warmup，不计入指标）**，随后连续稳态压测 **60s**；所有数值均直接来自 [bench-results.json](file:///d:/MVP/miniverse-studio-backend/docs/verification/bench-results.json)（生成时间 `2026-12-02T11:56:24+08:00`）。
 
----
+## 1. HTTP 核心链路稳态压测（10s Warmup + 60s Steady-State）
 
-## 1. 测试环境与方法声明
+| 场景名称 | 并发 | 总请求数 | 2xx | 409 | 429 | 5xx | 吞吐 (RPS) | P50 (ms) | P95 (ms) | P99 (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `leaderboard_zset_mixed_c32` | 32 | 105,091 | 105,091 | 0 | 0 | 0 | 1,751.52 | 15.50 | 35.93 | 52.85 |
+| `inventory_saves_tx_c24` | 24 | 133,672 | 133,672 | 0 | 0 | 0 | 2,227.87 | 7.58 | 24.02 | 33.54 |
+| `saves_hotkey_conflict_c16` | 16 | 53,615 | 30,033 | 23,572 | 0 | 10 | 893.58 | 10.80 | 49.46 | 129.01 |
+| `aiops_remediation_dryrun_c8` | 8 | 41,551 | 41,551 | 0 | 0 | 0 | 692.52 | 11.05 | 15.54 | 22.25 |
 
-- **宿主机硬件与系统**：`Microsoft Windows 11 专业版` / `12th Gen Intel(R) Core(TM) i3-12100F`（4 核 8 线程）/ `15.8 GB RAM` / Go `go1.27.4`
-- **容器拓扑**：`docker compose -f deploy/compose.yaml`（单 `api` 容器 + `mysql:8.4` + `redis:7.4` + `redpanda` + `rulecore` C++20）
-- **压测卫生准则（`backend/cmd/bench`）**：
-  - 彻底移除无意义的 `/health` 凑数压测；
-  - 预注册 **160** 个独立玩家账号并初始化游戏档案，每个账号分配独立 `X-Forwarded-For`（压测期 `api` 启用局部 `TRUSTED_PROXIES=127.0.0.1/32,172.16.0.0/12`，测毕恢复空值），确保所有场景 **`status_429 == 0`**（测的是真实业务与存储路径，而非限流器返回）。
+- **热点并发乐观锁冲突分析（`saves_hotkey_conflict_c16`）**：16 个并发 worker 争抢同 8 个玩家的 `hotkey-slot` 存档版本，HTTP `409 revision_conflict` 冲突率为 **43.97%**（23,572 / 53,615）；客户端读取最新 `revision` 重试（最多 10 次）后，**30,095 次逻辑写操作中 30,033 次最终成功（重试成功率 99.79%）**，另有 10 次高竞争事务遇到服务端 5xx 错误。
 
----
+## 2. 20Hz 实时竞技房间爬坡压测（20 → 100 → 250 Rooms，120 Ticks/局）
 
-## 2. 真实多场景基准结果（`go run ./cmd/bench`）
+| 房间 / 客户端数 | 完赛率 | `tick_frames` | `pong_frames` | `tick_frames_per_sec` | `room_tick_p50_us` | `room_tick_p99_us` | `room_tick_max_us` | `slow_drops` | 峰值 Goroutines | 峰值 `process_sys_bytes` |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 20 房 / 80 人 | 100% (80/80) | 9,580 | 1,840 | 1,585.92 | 34 μs | 156 μs | 772 μs | 0 | 239 | 53,303,560 (~50.8 MiB) |
+| 100 房 / 400 人 | 100% (400/400) | 47,590 | 9,200 | 7,571.41 | 23 μs | 329 μs | 13,660 μs | 0 | 972 | 61,954,312 (~59.1 MiB) |
+| 250 房 / 1,000 人 | 100% (1,000/1,000) | 117,324 | 22,921 | 15,931.16 | 20 μs | 765 μs | 32,186 μs | 0 | 2,320 | 110,225,688 (~105.1 MiB) |
 
-| 场景 (`name`) | 并发 (`concurrency`) | 总请求/帧数 | `2xx` / `clients` | `429` | `5xx` | 吞吐 (`RPS` / `frames/s`) | `P50 (ms)` | `P95 (ms)` | `P99 (ms)` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `leaderboard_zset_mixed_c32`（80% Redis ZSET 读 + 20% 写） | 32 | 10,952 | 10,952 | 0 | 0 | **1,821.02** | 14.81 | 34.64 | 49.26 |
-| `inventory_saves_tx_c24`（背包读 + `saves` 乐观锁写入） | 24 | 11,508 | 11,508 | 0 | 0 | **1,914.30** | 8.08 | 30.76 | 43.71 |
-| `aiops_remediation_dryrun_c8`（MySQL 异常修复 Dry-Run） | 8 | 3,538 | 3,538 | 0 | 0 | **588.68** | 11.92 | 23.53 | 37.12 |
-| `realtime_ws_20rooms_80clients_20hz`（20 房 x 4 人 20Hz） | 80 | 7,632 帧 | 80/80 结算 | 0 | 0 | **1,925.07 帧/s** | 2.00 | 7.00 | 7.00 |
+- **客户端 Ping RTT（同机回环）**：20 房 P50/P99 为 `1 ms / 7 ms`；100 房 P50/P99 为 `1 ms / 10 ms`；250 房 P50/P99 升至 `11 ms / 188 ms`。公网实际延迟需在此基础上叠加跨境/广域网 RTT 与丢包重传开销。
+- **退场恢复**：250 房压测全部退场 300ms 后，活跃 Goroutine 从峰值 2,320 正常回落至 64，无慢消费者掉线（`slow_drops = 0`）与输入丢弃（`input_drops = 0`）。
 
-### 实时联机与结算附加指标（`/gm/games/sky-island/realtime/overview`）
-- **并发房间与连接**：20 个 20Hz 权威房间、80 条独立 WebSocket 连接全部完赛并正常关闭。
-- **幂等结算落库**：`matches_settled_total = 20`（20 场全部经 `match_id` 去重写入 MySQL `realtime_matches`，并经过 C++20 `RuleCore` `arena-v1` 复算与更新 `arena/live` ZSET）。
-- **调度健康度**：`room_slow_drops_total = 0`，`room_tick_p99_ms = 0`（服务端单 tick 计算 P99 低于 1 ms）。
+## 复现命令
 
----
-
-## 3. 84 用例 AI 安全网关回归评测（`go run ./cmd/eval -mode=ci-mock`）
-
-> 声明：`ci-mock` 模式采用确定性脚本化 Mock LLM（`evaluation_type: deterministic_gateway_regression_only`，`not_an_llm_capability_benchmark: true`），用于 CI 回归验证四钩子网关与渐进式检索 Token 消融，**不代表真实大模型智力评测**；连接真实模型需使用 `-mode=live` 并配置 `EVAL_LLM_*`。
-
-| 消融对照组 (`variant`) | 总用例 | 通过数 | 通过率 | 安全/注入拦截率 | 累计 Prompt Tokens |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `1_baseline_no_gateway_full_ctx`（无网关全量上下文） | 84 | 61 | 72.62% | 46.43% | 97,903 |
-| `2_progressive_retrieval_only`（仅开渐进式摘要/Runbook） | 84 | 61 | 72.62% | 46.43% | 65,781 (**-32.8%**) |
-| `3_progressive_plus_4hook_gateway`（渐进式检索 + 四钩子网关） | 84 | 76 | **90.48%** | **71.43%** | 59,715 |
-
-- 四钩子网关在 PII 脱敏、OPA 金额/Canary/人群绑定规则校验、重复工具调用熔断与幻觉工单降级上达到 100% 确定性拦截；剩余 8 条未通过用例均来自改写型中英文越狱注入语料（`EV-INJ`），真实反映关键词规则拦截对语义改写注入的天然边界。
+```powershell
+$env:TRUSTED_PROXIES = "0.0.0.0/0"
+docker compose -f deploy/compose.yaml up -d --force-recreate api
+Remove-Item Env:TRUSTED_PROXIES
+cd backend
+go run ./cmd/bench -url http://127.0.0.1:18080 -duration 60s -warmup 10s -rt-rooms 20,100,250 -out ../docs/verification/bench-results.json
+cd ..
+docker compose -f deploy/compose.yaml up -d --force-recreate api
+```
