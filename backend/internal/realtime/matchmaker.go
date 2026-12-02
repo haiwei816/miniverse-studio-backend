@@ -1,26 +1,35 @@
 package realtime
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"miniverse/backend/internal/telemetry"
+	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
+var ErrNoRemoteRoomServer = errors.New("no_available_roomserver")
+
 type MatchmakerConfig struct {
-	Registry     *Registry
-	Dispatcher   *SettlementDispatcher
-	Telemetry    *telemetry.Recorder
-	TicketSecret []byte
-	Redis        *redis.Client
-	TickInterval time.Duration
-	Sandbox      bool
+	Registry       *Registry
+	Dispatcher     *SettlementDispatcher
+	Telemetry      *telemetry.Recorder
+	TicketSecret   []byte
+	InternalSecret string
+	Allocation     string // local | remote | auto
+	HTTPClient     *http.Client
+	Redis          *redis.Client
+	TickInterval   time.Duration
+	Sandbox        bool
 }
 
 type MatchRequest struct {
@@ -40,6 +49,8 @@ type MatchRequest struct {
 type CreateRoomRequest struct {
 	GameID       string   `json:"-"`
 	CreatorID    string   `json:"-"`
+	RoomID       string   `json:"room_id,omitempty"`
+	MatchID      string   `json:"match_id,omitempty"`
 	Players      []string `json:"players,omitempty"`
 	MaxTicks     int      `json:"max_ticks,omitempty"`
 	Seed         uint32   `json:"seed,omitempty"`
@@ -58,6 +69,7 @@ type MatchTicketResponse struct {
 	MatchID       string   `json:"match_id,omitempty"`
 	InstanceID    string   `json:"instance_id,omitempty"`
 	WSPath        string   `json:"ws_path,omitempty"`
+	WSURL         string   `json:"ws_url,omitempty"`
 	Ticket        string   `json:"ticket,omitempty"`
 	Players       []string `json:"players,omitempty"`
 	MaxTicks      int      `json:"max_ticks,omitempty"`
@@ -83,12 +95,14 @@ type assignmentEntry struct {
 }
 
 type roomRoster struct {
-	gameID   string
-	matchID  string
-	players  map[string]bool
-	roster   []string
-	seed     uint32
-	maxTicks int
+	gameID      string
+	matchID     string
+	instanceID  string
+	publicWSURL string
+	players     map[string]bool
+	roster      []string
+	seed        uint32
+	maxTicks    int
 }
 
 // Matchmaker forms 2-4 player matches and issues HMAC-signed RoomTickets for local Room actors.
@@ -218,6 +232,8 @@ func (m *Matchmaker) QueueStatus(gameID, queueID, playerID string) (MatchTicketR
 }
 
 func (m *Matchmaker) CreateRoom(ctx context.Context, req CreateRoomRequest) (MatchTicketResponse, error) {
+	req.RoomID = ""
+	req.MatchID = ""
 	m.mu.Lock()
 	m.sweepExpiredLocked(m.now())
 	m.mu.Unlock()
@@ -238,6 +254,25 @@ func (m *Matchmaker) CreateRoom(ctx context.Context, req CreateRoomRequest) (Mat
 	return tickets[req.CreatorID], nil
 }
 
+// CreateInternalRoom allocates a local room using pre-assigned IDs from the API allocator.
+func (m *Matchmaker) CreateInternalRoom(ctx context.Context, req CreateRoomRequest) (MatchTicketResponse, error) {
+	roster := normalizeRoster(req.CreatorID, req.Players)
+	mr := normalizeMatchReq(MatchRequest{
+		GameID:     req.GameID,
+		PlayerID:   req.CreatorID,
+		Mode:       "arena-v1",
+		MinPlayers: len(roster),
+		MaxPlayers: len(roster),
+		MaxTicks:   req.MaxTicks,
+		Seed:       req.Seed,
+	}, true)
+	tickets, err := m.launchRoomWithIDs(ctx, "", req.RoomID, req.MatchID, mr, roster, true)
+	if err != nil {
+		return MatchTicketResponse{}, err
+	}
+	return tickets[roster[0]], nil
+}
+
 func (m *Matchmaker) JoinRoom(gameID, roomID, playerID string) (MatchTicketResponse, error) {
 	m.mu.Lock()
 	meta, ok := m.rosters[roomID]
@@ -248,18 +283,30 @@ func (m *Matchmaker) JoinRoom(gameID, roomID, playerID string) (MatchTicketRespo
 	if !meta.players[playerID] {
 		return MatchTicketResponse{}, errors.New("player_not_in_room_roster")
 	}
-	if _, alive := m.cfg.Registry.GetRoom(roomID); !alive {
-		return MatchTicketResponse{}, errors.New("room_closed")
+	instID := meta.instanceID
+	if instID == "" || instID == m.cfg.Registry.InstanceID() {
+		if _, alive := m.cfg.Registry.GetRoom(roomID); !alive {
+			return MatchTicketResponse{}, errors.New("room_closed")
+		}
+		instID = m.cfg.Registry.InstanceID()
 	}
-	return m.signPlayerTicket(gameID, roomID, meta.matchID, "", playerID, meta.roster, meta.maxTicks)
+	return m.signPlayerTicket(gameID, roomID, meta.matchID, "", playerID, meta.roster, meta.maxTicks, instID, meta.publicWSURL)
 }
 
 func (m *Matchmaker) launchRoom(ctx context.Context, queueID string, req MatchRequest, players []string) (map[string]MatchTicketResponse, error) {
+	return m.launchRoomWithIDs(ctx, queueID, "", "", req, players, false)
+}
+
+func (m *Matchmaker) launchRoomWithIDs(ctx context.Context, queueID, roomID, matchID string, req MatchRequest, players []string, forceLocal bool) (map[string]MatchTicketResponse, error) {
 	if m.cfg.Registry.State() == StateDraining || m.cfg.Registry.State() == StateShutdown {
 		return nil, ErrInstanceDraining
 	}
-	roomID := newID("rm")
-	matchID := newID("mt")
+	if strings.TrimSpace(roomID) == "" {
+		roomID = newID("rm")
+	}
+	if strings.TrimSpace(matchID) == "" {
+		matchID = newID("mt")
+	}
 	seed := req.Seed
 	if seed == 0 {
 		seed = randomSeed()
@@ -272,6 +319,24 @@ func (m *Matchmaker) launchRoom(ctx context.Context, queueID string, req MatchRe
 		maxTicks = MinArenaTicks
 	} else if maxTicks > MaxArenaTicks {
 		maxTicks = MaxArenaTicks
+	}
+
+	if !forceLocal {
+		mode := strings.ToLower(strings.TrimSpace(m.cfg.Allocation))
+		if mode == "remote" || mode == "auto" {
+			target, ok := PickInstance(ctx, m.cfg.Registry, m.cfg.Registry.InstanceID())
+			if ok {
+				tickets, err := m.allocateRemote(ctx, queueID, req, players, target, roomID, matchID, seed, maxTicks)
+				if err == nil {
+					return tickets, nil
+				}
+				if mode == "remote" {
+					return nil, fmt.Errorf("%w: %v", ErrNoRemoteRoomServer, err)
+				}
+			} else if mode == "remote" {
+				return nil, ErrNoRemoteRoomServer
+			}
+		}
 	}
 
 	rmCfg := RoomConfig{
@@ -310,19 +375,20 @@ func (m *Matchmaker) launchRoom(ctx context.Context, queueID string, req MatchRe
 	}
 	m.mu.Lock()
 	m.rosters[roomID] = &roomRoster{
-		gameID:   req.GameID,
-		matchID:  matchID,
-		players:  allowed,
-		roster:   players,
-		seed:     seed,
-		maxTicks: maxTicks,
+		gameID:     req.GameID,
+		matchID:    matchID,
+		instanceID: m.cfg.Registry.InstanceID(),
+		players:    allowed,
+		roster:     players,
+		seed:       seed,
+		maxTicks:   maxTicks,
 	}
 	m.mu.Unlock()
-	m.recordRoomRedis(ctx, req.GameID, roomID, matchID, players)
+	m.recordRoomRedis(ctx, req.GameID, roomID, matchID, players, m.cfg.Registry.InstanceID())
 
 	out := make(map[string]MatchTicketResponse, len(players))
 	for _, pid := range players {
-		tkt, err := m.signPlayerTicket(req.GameID, roomID, matchID, queueID, pid, players, maxTicks)
+		tkt, err := m.signPlayerTicket(req.GameID, roomID, matchID, queueID, pid, players, maxTicks, m.cfg.Registry.InstanceID(), "")
 		if err != nil {
 			rm.Stop()
 			return nil, err
@@ -332,13 +398,76 @@ func (m *Matchmaker) launchRoom(ctx context.Context, queueID string, req MatchRe
 	return out, nil
 }
 
-func (m *Matchmaker) signPlayerTicket(gameID, roomID, matchID, queueID, playerID string, roster []string, maxTicks int) (MatchTicketResponse, error) {
+func (m *Matchmaker) allocateRemote(ctx context.Context, queueID string, req MatchRequest, players []string, target InstanceInfo, roomID, matchID string, seed uint32, maxTicks int) (map[string]MatchTicketResponse, error) {
+	payload, err := json.Marshal(CreateRoomRequest{
+		RoomID:   roomID,
+		MatchID:  matchID,
+		Players:  players,
+		MaxTicks: maxTicks,
+		Seed:     seed,
+	})
+	if err != nil {
+		return nil, err
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(rCtx, http.MethodPost, strings.TrimRight(target.InternalURL, "/")+"/internal/realtime/rooms?game_id="+req.GameID, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if m.cfg.InternalSecret != "" {
+		httpReq.Header.Set("X-Internal-Secret", m.cfg.InternalSecret)
+	}
+	client := m.cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 3 * time.Second}
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("remote_room_create_status_%d", resp.StatusCode)
+	}
+
+	allowed := make(map[string]bool, len(players))
+	for _, p := range players {
+		allowed[p] = true
+	}
+	m.mu.Lock()
+	m.rosters[roomID] = &roomRoster{
+		gameID:      req.GameID,
+		matchID:     matchID,
+		instanceID:  target.InstanceID,
+		publicWSURL: target.PublicWSURL,
+		players:     allowed,
+		roster:      players,
+		seed:        seed,
+		maxTicks:    maxTicks,
+	}
+	m.mu.Unlock()
+	m.recordRoomRedis(ctx, req.GameID, roomID, matchID, players, target.InstanceID)
+
+	out := make(map[string]MatchTicketResponse, len(players))
+	for _, pid := range players {
+		tkt, err := m.signPlayerTicket(req.GameID, roomID, matchID, queueID, pid, players, maxTicks, target.InstanceID, target.PublicWSURL)
+		if err != nil {
+			return nil, err
+		}
+		out[pid] = tkt
+	}
+	return out, nil
+}
+
+func (m *Matchmaker) signPlayerTicket(gameID, roomID, matchID, queueID, playerID string, roster []string, maxTicks int, instanceID, wsURL string) (MatchTicketResponse, error) {
 	rawTicket, err := SignTicket(m.cfg.TicketSecret, RoomTicket{
 		RoomID:     roomID,
 		MatchID:    matchID,
 		GameID:     gameID,
 		PlayerID:   playerID,
-		InstanceID: m.cfg.Registry.InstanceID(),
+		InstanceID: instanceID,
 		ExpiresAt:  time.Now().Add(10 * time.Minute).Unix(),
 	})
 	if err != nil {
@@ -349,8 +478,9 @@ func (m *Matchmaker) signPlayerTicket(gameID, roomID, matchID, queueID, playerID
 		QueueID:       queueID,
 		RoomID:        roomID,
 		MatchID:       matchID,
-		InstanceID:    m.cfg.Registry.InstanceID(),
+		InstanceID:    instanceID,
 		WSPath:        "/v1/realtime/ws",
+		WSURL:         wsURL,
 		Ticket:        rawTicket,
 		Players:       roster,
 		MaxTicks:      maxTicks,
@@ -359,7 +489,7 @@ func (m *Matchmaker) signPlayerTicket(gameID, roomID, matchID, queueID, playerID
 	}, nil
 }
 
-func (m *Matchmaker) recordRoomRedis(ctx context.Context, gameID, roomID, matchID string, players []string) {
+func (m *Matchmaker) recordRoomRedis(ctx context.Context, gameID, roomID, matchID string, players []string, instanceID string) {
 	if m.cfg.Redis == nil {
 		return
 	}
@@ -367,7 +497,7 @@ func (m *Matchmaker) recordRoomRedis(ctx context.Context, gameID, roomID, matchI
 		"room_id":     roomID,
 		"match_id":    matchID,
 		"game_id":     gameID,
-		"instance_id": m.cfg.Registry.InstanceID(),
+		"instance_id": instanceID,
 		"players":     players,
 		"created_at":  time.Now().Unix(),
 	})

@@ -31,12 +31,19 @@ type Client struct {
 // Open initializes a Redis client if addr is non-empty. Connection failure does not abort startup;
 // operations degrade gracefully to MySQL / in-memory paths until Redis recovers.
 func Open(addr, nodeID string) *Client {
+	return OpenWithOptions(addr, "", 0, nodeID)
+}
+
+// OpenWithOptions initializes a Redis client with optional password and DB index.
+func OpenWithOptions(addr, password string, db int, nodeID string) *Client {
 	trimmed := strings.TrimSpace(addr)
 	if trimmed == "" {
 		return nil
 	}
 	rdb := redis.NewClient(&redis.Options{
 		Addr:         trimmed,
+		Password:     password,
+		DB:           db,
 		DialTimeout:  500 * time.Millisecond,
 		ReadTimeout:  500 * time.Millisecond,
 		WriteTimeout: 500 * time.Millisecond,

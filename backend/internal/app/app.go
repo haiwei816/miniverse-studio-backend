@@ -46,6 +46,8 @@ func Run(cfg config.Config) error {
 	svc.CompanionModel = cfg.CompanionModel
 	svc.MetricsBearerToken = cfg.MetricsBearerToken
 	svc.RedisAddr = cfg.RedisAddr
+	svc.RedisPassword = cfg.RedisPassword
+	svc.RedisDB = cfg.RedisDB
 	svc.KafkaBrokers = cfg.KafkaBrokers
 	svc.PersistOpsEvents = true
 	defer svc.Close()
@@ -69,6 +71,9 @@ func Run(cfg config.Config) error {
 	rtSvc := realtime.New(realtime.ServiceConfig{
 		GameBackend:    svc,
 		InstanceID:     instID,
+		InternalURL:    cfg.RealtimeInternalURL,
+		PublicWSURL:    cfg.RealtimePublicWSURL,
+		Allocation:     cfg.RealtimeAllocation,
 		TicketSecret:   []byte(cfg.RealtimeTicketSecret),
 		InternalSecret: cfg.RealtimeInternalSec,
 		Sandbox:        cfg.IsSandbox(),

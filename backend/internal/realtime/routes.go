@@ -24,6 +24,9 @@ type ServiceConfig struct {
 	Telemetry       *telemetry.Recorder
 	Redis           *redis.Client
 	InstanceID      string
+	InternalURL     string
+	PublicWSURL     string
+	Allocation      string
 	TicketSecret    []byte
 	InternalSecret  string
 	TickInterval    time.Duration
@@ -59,19 +62,24 @@ func New(cfg ServiceConfig) *Service {
 	}
 
 	reg := NewRegistry(cfg.InstanceID, cfg.Redis, cfg.Telemetry)
+	if cfg.InternalURL != "" || cfg.PublicWSURL != "" {
+		reg.SetEndpoints(cfg.InternalURL, cfg.PublicWSURL)
+	}
 	disp := NewSettlementDispatcher(DispatcherConfig{
 		Settler:   cfg.Settler,
 		Redis:     cfg.Redis,
 		Telemetry: cfg.Telemetry,
 	})
 	mm := NewMatchmaker(MatchmakerConfig{
-		Registry:     reg,
-		Dispatcher:   disp,
-		Telemetry:    cfg.Telemetry,
-		TicketSecret: cfg.TicketSecret,
-		Redis:        cfg.Redis,
-		TickInterval: cfg.TickInterval,
-		Sandbox:      cfg.Sandbox,
+		Registry:       reg,
+		Dispatcher:     disp,
+		Telemetry:      cfg.Telemetry,
+		TicketSecret:   cfg.TicketSecret,
+		InternalSecret: cfg.InternalSecret,
+		Allocation:     cfg.Allocation,
+		Redis:          cfg.Redis,
+		TickInterval:   cfg.TickInterval,
+		Sandbox:        cfg.Sandbox,
 	})
 	return &Service{
 		cfg:        cfg,
@@ -135,13 +143,35 @@ func (s *Service) InspectRealtime(ctx context.Context, gameID string) map[string
 }
 
 // RequestInstanceDrain satisfies aiops.RealtimePort.
-func (s *Service) RequestInstanceDrain(_ context.Context, instanceID, _ string) error {
+func (s *Service) RequestInstanceDrain(ctx context.Context, instanceID, reason string) error {
 	target := strings.TrimSpace(instanceID)
 	if target == "" || target == s.registry.InstanceID() {
 		s.registry.StartDrain(s.cfg.MaxDrainTimeout)
 		return nil
 	}
-	return gamebackend.Bad(404, "realtime_instance_not_found")
+	inst, ok := s.registry.GetInstance(ctx, target)
+	if !ok || strings.TrimSpace(inst.InternalURL) == "" {
+		return gamebackend.Bad(404, "realtime_instance_not_found")
+	}
+	dCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(dCtx, http.MethodPost, strings.TrimRight(inst.InternalURL, "/")+"/internal/realtime/drain", nil)
+	if err != nil {
+		return gamebackend.Bad(502, "remote_drain_failed")
+	}
+	if s.cfg.InternalSecret != "" {
+		req.Header.Set("X-Internal-Secret", s.cfg.InternalSecret)
+	}
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	if err != nil {
+		return gamebackend.Bad(502, "remote_drain_failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return gamebackend.Bad(502, "remote_drain_failed")
+	}
+	_ = reason
+	return nil
 }
 
 // MountAPIRoutes registers player, GM, internal, and WebSocket endpoints on the main API mux.
@@ -207,6 +237,9 @@ func (s *Service) handleMatchmake(r *http.Request) (any, error) {
 	if errors.Is(err, ErrInstanceDraining) {
 		return nil, gamebackend.Bad(503, "realtime_instance_draining")
 	}
+	if errors.Is(err, ErrNoRemoteRoomServer) {
+		return nil, gamebackend.Bad(503, "no_available_roomserver")
+	}
 	return resp, err
 }
 
@@ -238,6 +271,9 @@ func (s *Service) handleCreateRoom(r *http.Request) (any, error) {
 	resp, err := s.matchmaker.CreateRoom(r.Context(), req)
 	if errors.Is(err, ErrInstanceDraining) {
 		return nil, gamebackend.Bad(503, "realtime_instance_draining")
+	}
+	if errors.Is(err, ErrNoRemoteRoomServer) {
+		return nil, gamebackend.Bad(503, "no_available_roomserver")
 	}
 	return resp, err
 }
@@ -297,7 +333,7 @@ func (s *Service) handleRoomServerCreate(w http.ResponseWriter, r *http.Request)
 	if req.GameID == "" {
 		req.GameID = "sky-island"
 	}
-	resp, err := s.matchmaker.CreateRoom(r.Context(), req)
+	resp, err := s.matchmaker.CreateInternalRoom(r.Context(), req)
 	if err != nil {
 		code := http.StatusInternalServerError
 		if errors.Is(err, ErrInstanceDraining) {

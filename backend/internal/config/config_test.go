@@ -187,6 +187,24 @@ func TestLoadExtendedDefaultsAndCompanionValidation(t *testing.T) {
 			ok: true,
 		},
 		{
+			name: "realtime allocation remote accepted",
+			env: map[string]string{
+				"APP_ENV":                "sandbox",
+				"REALTIME_ALLOCATION":    "remote",
+				"REALTIME_INTERNAL_URL":  "http://roomserver:8090",
+				"REALTIME_PUBLIC_WS_URL": "ws://127.0.0.1:18090/v1/realtime/ws",
+			},
+			ok: true,
+		},
+		{
+			name: "realtime allocation invalid rejected",
+			env: map[string]string{
+				"APP_ENV":             "sandbox",
+				"REALTIME_ALLOCATION": "bogus",
+			},
+			ok: false,
+		},
+		{
 			name: "metrics bearer token too short rejected",
 			env: map[string]string{
 				"METRICS_BEARER_TOKEN": "short",

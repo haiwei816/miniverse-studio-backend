@@ -6,6 +6,7 @@ import (
 	"errors"
 	"miniverse/backend/internal/telemetry"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +31,8 @@ type InstanceInfo struct {
 	InstanceID  string        `json:"instance_id"`
 	State       InstanceState `json:"state"`
 	ActiveRooms int           `json:"active_rooms"`
+	InternalURL string        `json:"internal_url,omitempty"`
+	PublicWSURL string        `json:"public_ws_url,omitempty"`
 	UpdatedAt   int64         `json:"updated_at"`
 }
 
@@ -41,6 +44,8 @@ type InstanceInfo struct {
 type Registry struct {
 	mu          sync.RWMutex
 	instanceID  string
+	internalURL string
+	publicWSURL string
 	state       InstanceState
 	rooms       map[string]*Room
 	redis       *redis.Client
@@ -51,6 +56,56 @@ type Registry struct {
 	drainedOnce sync.Once
 	drainedCh   chan struct{}
 	drainWG     sync.WaitGroup
+}
+
+// SetEndpoints configures advertised internal HTTP and public WebSocket URLs and refreshes heartbeat.
+func (r *Registry) SetEndpoints(internalURL, publicWSURL string) {
+	r.mu.Lock()
+	r.internalURL = strings.TrimRight(strings.TrimSpace(internalURL), "/")
+	r.publicWSURL = strings.TrimSpace(publicWSURL)
+	r.mu.Unlock()
+	r.writeHeartbeat(context.Background())
+}
+
+// ListInstances returns all known instances from Redis heartbeats (or self when Redis is unset).
+func (r *Registry) ListInstances(ctx context.Context) []InstanceInfo {
+	r.mu.RLock()
+	st := r.state
+	rooms := len(r.rooms)
+	r.mu.RUnlock()
+	return r.listInstances(ctx, st, rooms)
+}
+
+// GetInstance returns metadata for instanceID from local state or Redis heartbeat.
+func (r *Registry) GetInstance(ctx context.Context, instanceID string) (InstanceInfo, bool) {
+	target := strings.TrimSpace(instanceID)
+	if target == "" || target == r.instanceID {
+		r.mu.RLock()
+		info := InstanceInfo{
+			InstanceID:  r.instanceID,
+			State:       r.state,
+			ActiveRooms: len(r.rooms),
+			InternalURL: r.internalURL,
+			PublicWSURL: r.publicWSURL,
+			UpdatedAt:   time.Now().Unix(),
+		}
+		r.mu.RUnlock()
+		return info, true
+	}
+	if r.redis == nil {
+		return InstanceInfo{}, false
+	}
+	rCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	raw, err := r.redis.Get(rCtx, "mv:rt:inst:"+target).Result()
+	if err != nil {
+		return InstanceInfo{}, false
+	}
+	var info InstanceInfo
+	if json.Unmarshal([]byte(raw), &info) != nil || info.InstanceID == "" {
+		return InstanceInfo{}, false
+	}
+	return info, true
 }
 
 func NewRegistry(instanceID string, rdb *redis.Client, tel *telemetry.Recorder) *Registry {
@@ -274,6 +329,8 @@ func (r *Registry) writeHeartbeat(ctx context.Context) {
 		InstanceID:  r.instanceID,
 		State:       r.state,
 		ActiveRooms: len(r.rooms),
+		InternalURL: r.internalURL,
+		PublicWSURL: r.publicWSURL,
 		UpdatedAt:   time.Now().Unix(),
 	}
 	r.mu.RUnlock()

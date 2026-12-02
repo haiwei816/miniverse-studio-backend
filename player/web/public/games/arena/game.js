@@ -114,7 +114,7 @@
     if (!ticketInfo) return;
     if (ws) ws.close();
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-    const url = `${proto}${location.host}${ticketInfo.ws_path}`;
+    const url = ticketInfo.ws_url || `${proto}${location.host}${ticketInfo.ws_path}`;
 
     setStatus(useSeq ? `正在基于 seq=${lastSeq} 重连…` : '正在连接 WebSocket…');
     ws = new WebSocket(url);

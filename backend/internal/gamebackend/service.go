@@ -98,6 +98,8 @@ type Service struct {
 	CompanionModel        string
 	MetricsBearerToken    string
 	RedisAddr             string
+	RedisPassword         string
+	RedisDB               int
 	KafkaBrokers          []string
 	PersistOpsEvents      bool
 	ConcurrentDiagnostics bool

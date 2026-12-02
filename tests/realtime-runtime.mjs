@@ -272,6 +272,46 @@ try {
   assert.ok(['Draining', 'Shutdown'].includes(afterDrain.state), `expected Draining/Shutdown, got ${afterDrain.state}`);
 
   await api('/v1/games/sky-island/realtime/rooms', 'POST', { max_ticks: 20 }, players[0].access_token, 503);
+  await api('/gm/games/sky-island/realtime/resume', 'POST', {}, operator);
+
+  if (process.env.ROOMSERVER_URL) {
+    // Optional distributed allocation check when REALTIME_ALLOCATION=remote & roomserver profile is running.
+    const rsRoom = await api('/v1/games/sky-island/realtime/rooms', 'POST', {
+      max_ticks: 25,
+      seed: 98765,
+    }, players[0].access_token);
+    assert.ok(rsRoom.ws_url && rsRoom.ws_url.includes('18090'), `expected ws_url pointing to roomserver, got ${rsRoom.ws_url}`);
+    assert.equal(rsRoom.instance_id, 'roomserver-1');
+
+    const rsConn = await connectWS(rsRoom.ws_url);
+    rsConn.ws.send(JSON.stringify({ type: 'hello', ticket: rsRoom.ticket, last_seq: 0 }));
+    const rsWelcome = await rsConn.nextFrame();
+    assert.equal(rsWelcome.type, 'welcome');
+    const rsOver = await rsConn.readUntil((f) => f.type === 'match_over', 10000);
+    assert.equal(rsOver.match_id, rsRoom.match_id);
+    rsConn.ws.close();
+
+    await new Promise((r) => setTimeout(r, 300));
+    const rsSql = execFileSync('docker', [
+      'compose', '-f', 'deploy/compose.yaml', 'exec', '-T', 'mysql', 'sh', '-c',
+      `MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot miniverse -N -e "SELECT instance_id,rulecore_verified FROM realtime_matches WHERE match_id='${rsRoom.match_id}'"`,
+    ], { encoding: 'utf8' }).trim().split(/\s+/);
+    assert.equal(rsSql[0], 'roomserver-1');
+    assert.equal(Number(rsSql[1]), 1, 'expected remote roomserver HTTPSettler + RuleCore verification=1');
+
+    const drainRS = await callMCP(operator, 3, 'tools/call', {
+      name: 'propose_instance_drain',
+      arguments: { game_id: 'sky-island', instance_id: 'roomserver-1', reason: 'remote roomserver drain check' },
+    });
+    assert.equal(drainRS.structuredContent?.state, 'pending');
+    await api(`/gm/games/sky-island/requests/${drainRS.structuredContent.request_id}/approve`, 'POST', {
+      reason: 'approved remote roomserver drain',
+    }, reviewer);
+    const rsOverview = await api('/gm/games/sky-island/realtime/overview', 'GET', undefined, operator);
+    const rsInst = (rsOverview.instances || []).find((x) => x.instance_id === 'roomserver-1');
+    assert.ok(rsInst && ['Draining', 'Shutdown'].includes(rsInst.state), `expected roomserver-1 Draining/Shutdown, got ${JSON.stringify(rsInst)}`);
+    console.log('Remote Roomserver Allocation, HTTPSettler & Cross-Instance Drain: PASS');
+  }
 
   console.log('Real-Time Runtime: 4p matchmake, WS proxy, seq delta_catchup, C++20 arena-v1 verification, idempotent settlement & MCP drain: PASS');
 } finally {

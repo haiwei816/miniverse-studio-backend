@@ -16,7 +16,7 @@ func (s *Service) Initialize() error {
 	}
 	if strings.TrimSpace(s.RedisAddr) != "" {
 		nodeID := random()[:12]
-		s.Redis = redisx.Open(s.RedisAddr, nodeID)
+		s.Redis = redisx.OpenWithOptions(s.RedisAddr, s.RedisPassword, s.RedisDB, nodeID)
 		if s.Redis != nil && s.Redis.Raw() != nil {
 			s.LockStore = lock.NewRedisStore(s.Redis.Raw())
 			if s.rate.redisRateLimiter != nil {

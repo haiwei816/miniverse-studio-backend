@@ -31,10 +31,15 @@ type Config struct {
 	OpsAgentSecretKey     []byte
 	MetricsBearerToken    string
 	RedisAddr             string
+	RedisPassword         string
+	RedisDB               int
 	KafkaBrokers          []string
 	RealtimeTicketSecret  string
 	RealtimeInternalSec   string
 	RealtimeInstanceID    string
+	RealtimeInternalURL   string
+	RealtimePublicWSURL   string
+	RealtimeAllocation    string
 }
 
 func (c Config) IsSandbox() bool {
@@ -123,6 +128,16 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 	if redisAddr, ok := lookup("REDIS_ADDR"); ok {
 		cfg.RedisAddr = strings.TrimSpace(redisAddr)
 	}
+	if redisPass, ok := lookup("REDIS_PASSWORD"); ok {
+		cfg.RedisPassword = redisPass
+	}
+	if redisDBRaw, ok := lookup("REDIS_DB"); ok && strings.TrimSpace(redisDBRaw) != "" {
+		db, err := strconv.Atoi(strings.TrimSpace(redisDBRaw))
+		if err != nil {
+			return Config{}, errors.New("REDIS_DB must be an integer between 0 and 15")
+		}
+		cfg.RedisDB = db
+	}
 	if brokers, ok := lookup("KAFKA_BROKERS"); ok && strings.TrimSpace(brokers) != "" {
 		for _, b := range strings.Split(brokers, ",") {
 			if trimmed := strings.TrimSpace(b); trimmed != "" {
@@ -138,6 +153,16 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 	}
 	if instID, ok := lookup("REALTIME_INSTANCE_ID"); ok && strings.TrimSpace(instID) != "" {
 		cfg.RealtimeInstanceID = strings.TrimSpace(instID)
+	}
+	if internalURL, ok := lookup("REALTIME_INTERNAL_URL"); ok && strings.TrimSpace(internalURL) != "" {
+		cfg.RealtimeInternalURL = strings.TrimRight(strings.TrimSpace(internalURL), "/")
+	}
+	if publicWSURL, ok := lookup("REALTIME_PUBLIC_WS_URL"); ok && strings.TrimSpace(publicWSURL) != "" {
+		cfg.RealtimePublicWSURL = strings.TrimSpace(publicWSURL)
+	}
+	cfg.RealtimeAllocation = "local"
+	if alloc, ok := lookup("REALTIME_ALLOCATION"); ok && strings.TrimSpace(alloc) != "" {
+		cfg.RealtimeAllocation = strings.ToLower(strings.TrimSpace(alloc))
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -206,6 +231,26 @@ func (c Config) Validate() error {
 	}
 	if c.MetricsBearerToken != "" && len(c.MetricsBearerToken) < 16 {
 		return errors.New("METRICS_BEARER_TOKEN must be at least 16 characters when configured")
+	}
+	if c.RedisDB < 0 || c.RedisDB > 15 {
+		return errors.New("REDIS_DB must be between 0 and 15")
+	}
+	switch c.RealtimeAllocation {
+	case "", "local", "remote", "auto":
+	default:
+		return errors.New("REALTIME_ALLOCATION must be local, remote, or auto")
+	}
+	if c.RealtimeInternalURL != "" {
+		u, err := url.Parse(c.RealtimeInternalURL)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return errors.New("REALTIME_INTERNAL_URL must be an http/https URL")
+		}
+	}
+	if c.RealtimePublicWSURL != "" {
+		u, err := url.Parse(c.RealtimePublicWSURL)
+		if err != nil || u.Host == "" || (u.Scheme != "ws" && u.Scheme != "wss") {
+			return errors.New("REALTIME_PUBLIC_WS_URL must be a ws/wss URL")
+		}
 	}
 	if !c.IsSandbox() {
 		if len(c.RealtimeTicketSecret) < 32 {

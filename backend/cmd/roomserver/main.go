@@ -45,7 +45,11 @@ func main() {
 
 	var rdb *redis.Client
 	if cfg.RedisAddr != "" {
-		rdb = redis.NewClient(&redis.Options{Addr: cfg.RedisAddr})
+		rdb = redis.NewClient(&redis.Options{
+			Addr:     cfg.RedisAddr,
+			Password: cfg.RedisPassword,
+			DB:       cfg.RedisDB,
+		})
 		defer rdb.Close()
 	}
 
@@ -58,6 +62,8 @@ func main() {
 		Telemetry:      tel,
 		Redis:          rdb,
 		InstanceID:     instanceID,
+		InternalURL:    cfg.RealtimeInternalURL,
+		PublicWSURL:    cfg.RealtimePublicWSURL,
 		TicketSecret:   []byte(cfg.RealtimeTicketSecret),
 		InternalSecret: cfg.RealtimeInternalSec,
 		Sandbox:        cfg.IsSandbox(),

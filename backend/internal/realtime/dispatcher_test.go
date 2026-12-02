@@ -18,11 +18,12 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// miniRESP2ListServer implements the subset of RESP2 list/handshake commands used by SettlementDispatcher tests.
+// miniRESP2ListServer implements the subset of RESP2 list/KV commands used by realtime tests.
 type miniRESP2ListServer struct {
 	ln    net.Listener
 	mu    sync.Mutex
 	lists map[string][]string
+	kv    map[string]string
 	wg    sync.WaitGroup
 }
 
@@ -32,7 +33,7 @@ func startMiniRESP2Server(t *testing.T) *miniRESP2ListServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &miniRESP2ListServer{ln: ln, lists: map[string][]string{}}
+	s := &miniRESP2ListServer{ln: ln, lists: map[string][]string{}, kv: map[string]string{}}
 	s.wg.Add(1)
 	go s.acceptLoop()
 	t.Cleanup(func() {
@@ -75,6 +76,57 @@ func (s *miniRESP2ListServer) serveConn(c net.Conn) {
 			out = "+PONG\r\n"
 		case "CLIENT", "QUIT":
 			out = "+OK\r\n"
+		case "SET":
+			if len(args) >= 3 {
+				s.mu.Lock()
+				s.kv[args[1]] = args[2]
+				s.mu.Unlock()
+			}
+			out = "+OK\r\n"
+		case "GET":
+			s.mu.Lock()
+			v, ok := s.kv[args[1]]
+			s.mu.Unlock()
+			if !ok {
+				out = "$-1\r\n"
+			} else {
+				out = fmt.Sprintf("$%d\r\n%s\r\n", len(v), v)
+			}
+		case "MGET":
+			s.mu.Lock()
+			var b strings.Builder
+			b.WriteString(fmt.Sprintf("*%d\r\n", len(args)-1))
+			for _, k := range args[1:] {
+				if v, ok := s.kv[k]; ok {
+					b.WriteString(fmt.Sprintf("$%d\r\n%s\r\n", len(v), v))
+				} else {
+					b.WriteString("$-1\r\n")
+				}
+			}
+			s.mu.Unlock()
+			out = b.String()
+		case "SCAN":
+			prefix := ""
+			for i := 2; i+1 < len(args); i++ {
+				if strings.EqualFold(args[i], "MATCH") {
+					prefix = strings.TrimSuffix(args[i+1], "*")
+				}
+			}
+			s.mu.Lock()
+			var matched []string
+			for k := range s.kv {
+				if prefix == "" || strings.HasPrefix(k, prefix) {
+					matched = append(matched, k)
+				}
+			}
+			s.mu.Unlock()
+			var b strings.Builder
+			b.WriteString("*2\r\n$1\r\n0\r\n")
+			b.WriteString(fmt.Sprintf("*%d\r\n", len(matched)))
+			for _, k := range matched {
+				b.WriteString(fmt.Sprintf("$%d\r\n%s\r\n", len(k), k))
+			}
+			out = b.String()
 		case "LPUSH":
 			s.mu.Lock()
 			for _, v := range args[2:] {
