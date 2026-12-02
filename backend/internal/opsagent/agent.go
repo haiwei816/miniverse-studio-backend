@@ -98,11 +98,12 @@ type MCPClient interface {
 }
 
 type ModelConfig struct {
-	Protocol string
-	URL      string
-	APIKey   string
-	Model    string
-	Sandbox  bool
+	Protocol    string
+	URL         string
+	APIKey      string
+	Model       string
+	Sandbox     bool
+	Temperature *float64
 }
 
 // StreamEvent reports real-time progress for SSE diagnostic streaming.
@@ -713,11 +714,15 @@ type chatUsage struct {
 }
 
 func callOpenAIChat(ctx context.Context, client *http.Client, cfg ModelConfig, messages []chatMessage, tools []map[string]any) (chatMessage, chatUsage, error) {
+	temp := 0.1
+	if cfg.Temperature != nil {
+		temp = *cfg.Temperature
+	}
 	body := map[string]any{
 		"model":       cfg.Model,
 		"messages":    messages,
 		"max_tokens":  900,
-		"temperature": 0.1,
+		"temperature": temp,
 		"stream":      false,
 	}
 	if len(tools) > 0 {
@@ -908,10 +913,14 @@ func runAnthropicLLM(ctx context.Context, cfg ModelConfig, client MCPClient, req
 }
 
 func callAnthropicMessages(ctx context.Context, client *http.Client, cfg ModelConfig, systemPrompt string, messages []anthropicMessage, tools []map[string]any) (string, []anthropicContentBlock, chatUsage, error) {
+	temp := 0.1
+	if cfg.Temperature != nil {
+		temp = *cfg.Temperature
+	}
 	body := map[string]any{
 		"model":       cfg.Model,
 		"max_tokens":  1024,
-		"temperature": 0.1,
+		"temperature": temp,
 		"messages":    messages,
 	}
 	if strings.TrimSpace(systemPrompt) != "" {
