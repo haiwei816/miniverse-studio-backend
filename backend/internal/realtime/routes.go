@@ -41,7 +41,7 @@ type Service struct {
 }
 
 func New(cfg ServiceConfig) *Service {
-	if len(cfg.TicketSecret) == 0 {
+	if len(cfg.TicketSecret) == 0 && cfg.Sandbox {
 		cfg.TicketSecret = []byte("miniverse-sandbox-rt-secret-do-not-use-in-prod")
 	}
 	if cfg.Settler == nil && cfg.GameBackend != nil {
@@ -65,6 +65,7 @@ func New(cfg ServiceConfig) *Service {
 		TicketSecret: cfg.TicketSecret,
 		Redis:        cfg.Redis,
 		TickInterval: cfg.TickInterval,
+		Sandbox:      cfg.Sandbox,
 	})
 	return &Service{
 		cfg:        cfg,
@@ -336,8 +337,12 @@ func (s *Service) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	tktToken := strings.TrimSpace(r.URL.Query().Get("ticket"))
-	lastSeq, _ := strconv.ParseUint(strings.TrimSpace(r.URL.Query().Get("last_seq")), 10, 64)
+	var tktToken string
+	var lastSeq uint64
+	if s.cfg.Sandbox {
+		tktToken = strings.TrimSpace(r.URL.Query().Get("ticket"))
+		lastSeq, _ = strconv.ParseUint(strings.TrimSpace(r.URL.Query().Get("last_seq")), 10, 64)
+	}
 	if tktToken == "" {
 		tktToken, lastSeq, err = readHelloFrame(ws)
 		if err != nil {

@@ -20,6 +20,7 @@ type MatchmakerConfig struct {
 	TicketSecret []byte
 	Redis        *redis.Client
 	TickInterval time.Duration
+	Sandbox      bool
 }
 
 type MatchRequest struct {
@@ -30,10 +31,10 @@ type MatchRequest struct {
 	MaxPlayers   int    `json:"max_players,omitempty"`
 	MaxTicks     int    `json:"max_ticks,omitempty"`
 	Seed         uint32 `json:"seed,omitempty"`
-	BoardID      string `json:"board_id,omitempty"`
-	Season       string `json:"season,omitempty"`
-	RewardItem   string `json:"reward_item,omitempty"`
-	WinnerReward int64  `json:"winner_reward,omitempty"`
+	BoardID      string `json:"-"`
+	Season       string `json:"-"`
+	RewardItem   string `json:"-"`
+	WinnerReward int64  `json:"-"`
 }
 
 type CreateRoomRequest struct {
@@ -42,10 +43,10 @@ type CreateRoomRequest struct {
 	Players      []string `json:"players,omitempty"`
 	MaxTicks     int      `json:"max_ticks,omitempty"`
 	Seed         uint32   `json:"seed,omitempty"`
-	BoardID      string   `json:"board_id,omitempty"`
-	Season       string   `json:"season,omitempty"`
-	RewardItem   string   `json:"reward_item,omitempty"`
-	WinnerReward int64    `json:"winner_reward,omitempty"`
+	BoardID      string   `json:"-"`
+	Season       string   `json:"-"`
+	RewardItem   string   `json:"-"`
+	WinnerReward int64    `json:"-"`
 }
 
 type MatchTicketResponse struct {
@@ -59,7 +60,6 @@ type MatchTicketResponse struct {
 	WSPath        string   `json:"ws_path,omitempty"`
 	Ticket        string   `json:"ticket,omitempty"`
 	Players       []string `json:"players,omitempty"`
-	Seed          uint32   `json:"seed,omitempty"`
 	MaxTicks      int      `json:"max_ticks,omitempty"`
 }
 
@@ -146,7 +146,7 @@ func (m *Matchmaker) sweepExpiredLocked(now time.Time) {
 }
 
 func (m *Matchmaker) EnqueueMatch(ctx context.Context, req MatchRequest) (MatchTicketResponse, error) {
-	req = normalizeMatchReq(req)
+	req = normalizeMatchReq(req, m.cfg.Sandbox)
 	qKey := req.GameID + ":" + req.Mode
 	now := m.now()
 
@@ -223,18 +223,14 @@ func (m *Matchmaker) CreateRoom(ctx context.Context, req CreateRoomRequest) (Mat
 	m.mu.Unlock()
 	roster := normalizeRoster(req.CreatorID, req.Players)
 	mr := normalizeMatchReq(MatchRequest{
-		GameID:       req.GameID,
-		PlayerID:     req.CreatorID,
-		Mode:         "arena-v1",
-		MinPlayers:   len(roster),
-		MaxPlayers:   len(roster),
-		MaxTicks:     req.MaxTicks,
-		Seed:         req.Seed,
-		BoardID:      req.BoardID,
-		Season:       req.Season,
-		RewardItem:   req.RewardItem,
-		WinnerReward: req.WinnerReward,
-	})
+		GameID:     req.GameID,
+		PlayerID:   req.CreatorID,
+		Mode:       "arena-v1",
+		MinPlayers: len(roster),
+		MaxPlayers: len(roster),
+		MaxTicks:   req.MaxTicks,
+		Seed:       req.Seed,
+	}, m.cfg.Sandbox)
 	tickets, err := m.launchRoom(ctx, "", mr, roster)
 	if err != nil {
 		return MatchTicketResponse{}, err
@@ -255,7 +251,7 @@ func (m *Matchmaker) JoinRoom(gameID, roomID, playerID string) (MatchTicketRespo
 	if _, alive := m.cfg.Registry.GetRoom(roomID); !alive {
 		return MatchTicketResponse{}, errors.New("room_closed")
 	}
-	return m.signPlayerTicket(gameID, roomID, meta.matchID, "", playerID, meta.roster, meta.seed, meta.maxTicks)
+	return m.signPlayerTicket(gameID, roomID, meta.matchID, "", playerID, meta.roster, meta.maxTicks)
 }
 
 func (m *Matchmaker) launchRoom(ctx context.Context, queueID string, req MatchRequest, players []string) (map[string]MatchTicketResponse, error) {
@@ -271,6 +267,11 @@ func (m *Matchmaker) launchRoom(ctx context.Context, queueID string, req MatchRe
 	maxTicks := req.MaxTicks
 	if maxTicks <= 0 {
 		maxTicks = DefaultMaxTicks
+	}
+	if maxTicks < MinArenaTicks {
+		maxTicks = MinArenaTicks
+	} else if maxTicks > MaxArenaTicks {
+		maxTicks = MaxArenaTicks
 	}
 
 	rmCfg := RoomConfig{
@@ -321,7 +322,7 @@ func (m *Matchmaker) launchRoom(ctx context.Context, queueID string, req MatchRe
 
 	out := make(map[string]MatchTicketResponse, len(players))
 	for _, pid := range players {
-		tkt, err := m.signPlayerTicket(req.GameID, roomID, matchID, queueID, pid, players, seed, maxTicks)
+		tkt, err := m.signPlayerTicket(req.GameID, roomID, matchID, queueID, pid, players, maxTicks)
 		if err != nil {
 			rm.Stop()
 			return nil, err
@@ -331,7 +332,7 @@ func (m *Matchmaker) launchRoom(ctx context.Context, queueID string, req MatchRe
 	return out, nil
 }
 
-func (m *Matchmaker) signPlayerTicket(gameID, roomID, matchID, queueID, playerID string, roster []string, seed uint32, maxTicks int) (MatchTicketResponse, error) {
+func (m *Matchmaker) signPlayerTicket(gameID, roomID, matchID, queueID, playerID string, roster []string, maxTicks int) (MatchTicketResponse, error) {
 	rawTicket, err := SignTicket(m.cfg.TicketSecret, RoomTicket{
 		RoomID:     roomID,
 		MatchID:    matchID,
@@ -352,7 +353,6 @@ func (m *Matchmaker) signPlayerTicket(gameID, roomID, matchID, queueID, playerID
 		WSPath:        "/v1/realtime/ws",
 		Ticket:        rawTicket,
 		Players:       roster,
-		Seed:          seed,
 		MaxTicks:      maxTicks,
 		QueuedCount:   len(roster),
 		RequiredCount: len(roster),
@@ -379,7 +379,7 @@ func (m *Matchmaker) recordRoomRedis(ctx context.Context, gameID, roomID, matchI
 	_ = m.cfg.Redis.Set(rCtx, "mv:rt:room:"+roomID, string(raw), 5*time.Minute).Err()
 }
 
-func normalizeMatchReq(req MatchRequest) MatchRequest {
+func normalizeMatchReq(req MatchRequest, sandbox bool) MatchRequest {
 	if req.Mode == "" {
 		req.Mode = "arena-v1"
 	}
@@ -392,29 +392,23 @@ func normalizeMatchReq(req MatchRequest) MatchRequest {
 	if req.MaxPlayers < req.MinPlayers || req.MaxPlayers > 4 {
 		req.MaxPlayers = 4
 	}
-	if req.MaxTicks <= 0 || req.MaxTicks > 2400 {
+	if !sandbox {
+		req.Seed = 0
+		req.MaxTicks = DefaultMaxTicks
+	} else {
 		if req.MaxTicks <= 0 {
 			req.MaxTicks = DefaultMaxTicks
-		} else {
-			req.MaxTicks = 2400
+		} else if req.MaxTicks < MinArenaTicks {
+			req.MaxTicks = MinArenaTicks
+		} else if req.MaxTicks > MaxArenaTicks {
+			req.MaxTicks = MaxArenaTicks
 		}
 	}
-	if req.BoardID == "" {
-		req.BoardID = "arena"
-	}
-	if req.Season == "" {
-		req.Season = "live"
-	}
-	if req.RewardItem == "" {
-		if req.GameID == "card-game" {
-			req.RewardItem = "gem"
-		} else {
-			req.RewardItem = "wood"
-		}
-	}
-	if req.WinnerReward <= 0 {
-		req.WinnerReward = 1
-	}
+	policy := DefaultRewardPolicy(req.GameID)
+	req.BoardID = policy.BoardID
+	req.Season = policy.Season
+	req.RewardItem = policy.RewardItem
+	req.WinnerReward = policy.WinnerReward
 	return req
 }
 

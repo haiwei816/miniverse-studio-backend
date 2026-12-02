@@ -227,12 +227,16 @@ func runRealtimeBench(client *http.Client, baseURL, gmToken string, players []pl
 		wg.Add(1)
 		go func(tc roomClientTarget) {
 			defer wg.Done()
-			ws, _, err := websocket.DefaultDialer.Dial(wsBase+"/v1/realtime/ws?ticket="+tc.ticket, nil)
+			ws, _, err := websocket.DefaultDialer.Dial(wsBase+"/v1/realtime/ws", nil)
 			if err != nil {
 				errs.Add(1)
 				return
 			}
 			defer ws.Close()
+			if err := ws.WriteJSON(map[string]any{"type": "hello", "ticket": tc.ticket}); err != nil {
+				errs.Add(1)
+				return
+			}
 			localRTTs := make([]int64, 0, 16)
 			doneCh := make(chan struct{})
 			go func() {

@@ -39,6 +39,8 @@ services:
       OPS_AGENT_MODEL: ${OPS_AGENT_MODEL:-}
       OPS_AGENT_SECRET_KEY: ${OPS_AGENT_SECRET_KEY:-}
       METRICS_BEARER_TOKEN: ${METRICS_BEARER_TOKEN:-sandbox-metrics-scrape-token}
+      REALTIME_TICKET_SECRET: ${REALTIME_TICKET_SECRET:-sandbox-realtime-ticket-secret-32chars}
+      REALTIME_INTERNAL_SECRET: ${REALTIME_INTERNAL_SECRET:-sandbox-realtime-internal-sec}
       REDIS_ADDR: ${REDIS_ADDR:-redis:6379}
       KAFKA_BROKERS: ${KAFKA_BROKERS:-redpanda:9092}
     depends_on:
@@ -105,6 +107,8 @@ services:
       REDIS_ADDR: redis:6379
       API_BASE_URL: http://api:8080
       REALTIME_INSTANCE_ID: roomserver-1
+      REALTIME_TICKET_SECRET: ${REALTIME_TICKET_SECRET:-sandbox-realtime-ticket-secret-32chars}
+      REALTIME_INTERNAL_SECRET: ${REALTIME_INTERNAL_SECRET:-sandbox-realtime-internal-sec}
     ports: ["127.0.0.1:${ROOMSERVER_PORT:-18090}:8090"]
     depends_on:
       api: {condition: service_healthy}

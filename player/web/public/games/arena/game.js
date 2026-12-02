@@ -80,13 +80,12 @@
     if (!ticketInfo) return;
     if (ws) ws.close();
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-    const q = new URLSearchParams({ ticket: ticketInfo.ticket });
-    if (useSeq && lastSeq > 0) q.set('last_seq', String(lastSeq));
-    const url = `${proto}${location.host}${ticketInfo.ws_path}?${q.toString()}`;
+    const url = `${proto}${location.host}${ticketInfo.ws_path}`;
 
     setStatus(useSeq ? `正在基于 seq=${lastSeq} 重连…` : '正在连接 WebSocket…');
     ws = new WebSocket(url);
     ws.onopen = () => {
+      ws.send(JSON.stringify({ type: 'hello', ticket: ticketInfo.ticket, last_seq: useSeq ? lastSeq : 0 }));
       setStatus('已连接 20Hz 房间', 'ok');
       el.btnDisconnect.disabled = false;
       el.btnSpeedHack.disabled = false;

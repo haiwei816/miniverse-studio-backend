@@ -16,6 +16,8 @@ try {
     '-e', 'MYSQL_DSN=miniverse:local-development-only@tcp(mysql:3306)/miniverse?parseTime=true',
     '-e', 'APP_ENV=production',
     '-e', 'HTTP_HOST=0.0.0.0',
+    '-e', 'REALTIME_TICKET_SECRET=prod-boundary-test-ticket-secret-32b',
+    '-e', 'REALTIME_INTERNAL_SECRET=prod-boundary-internal-sec',
     image,
   ]);
 

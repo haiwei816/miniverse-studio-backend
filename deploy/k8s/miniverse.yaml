@@ -51,6 +51,16 @@ spec:
                 secretKeyRef:
                   name: miniverse-secrets
                   key: ops_agent_secret_key
+            - name: REALTIME_TICKET_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: miniverse-secrets
+                  key: realtime_ticket_secret
+            - name: REALTIME_INTERNAL_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: miniverse-secrets
+                  key: realtime_internal_secret
           livenessProbe:
             httpGet:
               path: /health

@@ -207,6 +207,14 @@ func (c Config) Validate() error {
 	if c.MetricsBearerToken != "" && len(c.MetricsBearerToken) < 16 {
 		return errors.New("METRICS_BEARER_TOKEN must be at least 16 characters when configured")
 	}
+	if !c.IsSandbox() {
+		if len(c.RealtimeTicketSecret) < 32 {
+			return errors.New("REALTIME_TICKET_SECRET must be at least 32 characters outside sandbox")
+		}
+		if len(c.RealtimeInternalSec) < 16 {
+			return errors.New("REALTIME_INTERNAL_SECRET must be at least 16 characters outside sandbox")
+		}
+	}
 	return nil
 }
 

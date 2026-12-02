@@ -325,6 +325,7 @@ func TestMatchmakerSweepsExpiredQueuesAndAssignments(t *testing.T) {
 		Registry:     reg,
 		TicketSecret: []byte("sweep-secret-1234567890abcdef"),
 		TickInterval: 20 * time.Millisecond,
+		Sandbox:      true,
 	})
 	mm.nowFn = func() time.Time { return clock }
 
@@ -333,7 +334,7 @@ func TestMatchmakerSweepsExpiredQueuesAndAssignments(t *testing.T) {
 		GameID:     "sky-island",
 		PlayerID:   "stale-p1",
 		MinPlayers: 2,
-		MaxTicks:   5,
+		MaxTicks:   20,
 	})
 	if err != nil || r1.Status != "queued" {
 		t.Fatalf("unexpected r1: %+v err=%v", r1, err)
@@ -346,8 +347,8 @@ func TestMatchmakerSweepsExpiredQueuesAndAssignments(t *testing.T) {
 	}
 
 	// Create and settle a matched queue, then confirm assignment entry also expires.
-	_, _ = mm.EnqueueMatch(context.Background(), MatchRequest{GameID: "sky-island", PlayerID: "p-a", MinPlayers: 2, MaxTicks: 5})
-	matched, err := mm.EnqueueMatch(context.Background(), MatchRequest{GameID: "sky-island", PlayerID: "p-b", MinPlayers: 2, MaxTicks: 5})
+	_, _ = mm.EnqueueMatch(context.Background(), MatchRequest{GameID: "sky-island", PlayerID: "p-a", MinPlayers: 2, MaxTicks: 20})
+	matched, err := mm.EnqueueMatch(context.Background(), MatchRequest{GameID: "sky-island", PlayerID: "p-b", MinPlayers: 2, MaxTicks: 20})
 	if err != nil || matched.Status != "matched" {
 		t.Fatalf("expected match, got %+v err=%v", matched, err)
 	}
@@ -422,4 +423,81 @@ func readServerFrame(t *testing.T, ws *websocket.Conn) ServerFrame {
 		t.Fatalf("Unmarshal frame %s: %v", string(data), err)
 	}
 	return f
+}
+
+func TestCreateRoomIgnoresTamperedRewardsAndQueryTicketOutsideSandbox(t *testing.T) {
+	settler := newFakeSettler()
+	svc := New(ServiceConfig{
+		Settler:      settler,
+		InstanceID:   "rt-prod-sec",
+		TicketSecret: []byte("0123456789abcdef0123456789abcdef"),
+		TickInterval: 5 * time.Millisecond,
+		Sandbox:      false,
+	})
+	defer svc.Close()
+
+	// Verify JSON decoding cannot inject reward_item / winner_reward / board_id / season,
+	// and non-sandbox ignores seed/max_ticks overrides.
+	body := `{"players":["p1"],"reward_item":"diamond","winner_reward":999999,"board_id":"hacked","season":"s99","seed":42,"max_ticks":99999}`
+	var req CreateRoomRequest
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatalf("Unmarshal CreateRoomRequest: %v", err)
+	}
+	req.GameID = "sky-island"
+	req.CreatorID = "p1"
+	resp, err := svc.matchmaker.CreateRoom(context.Background(), req)
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	if resp.MaxTicks != DefaultMaxTicks {
+		t.Fatalf("expected non-sandbox max_ticks=%d, got %d", DefaultMaxTicks, resp.MaxTicks)
+	}
+	rm, ok := svc.registry.GetRoom(resp.RoomID)
+	if !ok {
+		t.Fatal("expected room registered")
+	}
+	if rm.cfg.RewardItem != "wood" || rm.cfg.WinnerReward != 1 || rm.cfg.BoardID != "arena" || rm.cfg.Season != "live" {
+		t.Fatalf("expected server-authoritative reward policy, got item=%q amount=%d board=%q season=%q",
+			rm.cfg.RewardItem, rm.cfg.WinnerReward, rm.cfg.BoardID, rm.cfg.Season)
+	}
+	if rm.cfg.Seed == 42 {
+		t.Fatalf("expected non-sandbox seed override ignored, got seed=%d", rm.cfg.Seed)
+	}
+
+	// Outside sandbox, ?ticket= query auth must be ignored and WS must require hello frame.
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/realtime/ws", svc.handleWS)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/realtime/ws"
+
+	cQuery, _, err := websocket.DefaultDialer.Dial(wsURL+"?ticket="+resp.Ticket, nil)
+	if err != nil {
+		t.Fatalf("dial with query ticket: %v", err)
+	}
+	// Close write side or wait briefly? Closing after dial without hello isn't readable unless we wait for readHelloFrame,
+	// or send a dummy non-ticket hello frame and verify server rejects with invalid_hello_ticket.
+	_ = cQuery.WriteJSON(ClientFrame{Type: "ping"})
+	errFrame := readServerFrame(t, cQuery)
+	_ = cQuery.Close()
+	if errFrame.Type != "error" || errFrame.Error != "invalid_hello_ticket" {
+		t.Fatalf("expected invalid_hello_ticket when query ticket ignored outside sandbox, got %+v", errFrame)
+	}
+
+	// Connecting with a proper hello frame succeeds.
+	cHello, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial hello: %v", err)
+	}
+	if err := cHello.WriteJSON(ClientFrame{Type: "hello", Ticket: resp.Ticket}); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	welcome := readServerFrame(t, cHello)
+	_ = cHello.Close()
+	if welcome.Type != "welcome" {
+		t.Fatalf("expected welcome after hello frame, got %+v", welcome)
+	}
+
+	rm.Stop()
+	rm.Wait()
 }

@@ -15,13 +15,37 @@ type RealtimePlayerResult struct {
 	Rank     int    `json:"rank"`
 }
 
+// RealtimeRewardPolicy defines the server-authoritative leaderboard target and
+// winner item grant for realtime matches.
+type RealtimeRewardPolicy struct {
+	BoardID      string
+	Season       string
+	RewardItem   string
+	WinnerReward int64
+}
+
+// DefaultRealtimeRewardPolicy resolves the authoritative reward policy for gameID,
+// ensuring caller-supplied match settlement payloads cannot inflate rewards.
+func DefaultRealtimeRewardPolicy(gameID string) RealtimeRewardPolicy {
+	item := "wood"
+	if gameID == "card-game" {
+		item = "gem"
+	}
+	return RealtimeRewardPolicy{
+		BoardID:      "arena",
+		Season:       "live",
+		RewardItem:   item,
+		WinnerReward: 1,
+	}
+}
+
 type RealtimeMatchSettlement struct {
 	MatchID          string                 `json:"match_id"`
 	GameID           string                 `json:"game_id"`
 	RoomID           string                 `json:"room_id"`
 	InstanceID       string                 `json:"instance_id"`
-	BoardID          string                 `json:"board_id,omitempty"`
-	Season           string                 `json:"season,omitempty"`
+	BoardID          string                 `json:"-"`
+	Season           string                 `json:"-"`
 	Seed             int64                  `json:"seed"`
 	TickCount        int                    `json:"tick_count"`
 	WinnerID         string                 `json:"winner_id"`
@@ -30,8 +54,8 @@ type RealtimeMatchSettlement struct {
 	ActionLog        []uint32               `json:"action_log,omitempty"`
 	Suspicious       bool                   `json:"suspicious"`
 	RuleCoreVerified *bool                  `json:"rulecore_verified,omitempty"`
-	RewardItem       string                 `json:"reward_item,omitempty"`
-	WinnerReward     int64                  `json:"winner_reward,omitempty"`
+	RewardItem       string                 `json:"-"`
+	WinnerReward     int64                  `json:"-"`
 	Results          []RealtimePlayerResult `json:"results"`
 }
 
@@ -51,14 +75,9 @@ func (s *Service) SettleRealtimeMatch(ctx context.Context, in RealtimeMatchSettl
 			in.RuleCoreVerified = &ok
 		}
 	}
-	boardID := strings.TrimSpace(in.BoardID)
-	if boardID == "" {
-		boardID = "arena"
-	}
-	season := strings.TrimSpace(in.Season)
-	if season == "" {
-		season = "live"
-	}
+	policy := DefaultRealtimeRewardPolicy(in.GameID)
+	boardID := policy.BoardID
+	season := policy.Season
 	resultsRaw, _ := json.Marshal(in.Results)
 	if len(resultsRaw) == 0 {
 		resultsRaw = []byte("[]")
@@ -83,8 +102,8 @@ func (s *Service) SettleRealtimeMatch(ctx context.Context, in RealtimeMatchSettl
 			return nil
 		}
 		updatedScores = s.applyMatchScoresTx(ctx, tx, in, boardID, season, reachedNano)
-		if in.WinnerID != "" && in.WinnerReward > 0 && in.RewardItem != "" {
-			if err := grant(ctx, tx, in.GameID, in.WinnerID, "rt:"+in.MatchID, in.RewardItem, in.WinnerReward); err != nil {
+		if in.WinnerID != "" && policy.WinnerReward > 0 && policy.RewardItem != "" {
+			if err := grant(ctx, tx, in.GameID, in.WinnerID, "rt:"+in.MatchID, policy.RewardItem, policy.WinnerReward); err != nil {
 				return err
 			}
 		}

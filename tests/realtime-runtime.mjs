@@ -56,6 +56,19 @@ async function callMCP(token, id, method, params) {
   return rpc.result;
 }
 
+async function internalPost(path, body, expectStatus = 200) {
+  const res = await fetch(base + path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Internal-Secret': process.env.REALTIME_INTERNAL_SECRET || 'sandbox-realtime-internal-sec',
+    },
+    body: JSON.stringify(body),
+  });
+  assert.equal(res.status, expectStatus, `POST ${path} status ${res.status}`);
+  return res.json();
+}
+
 const operator = await gm('operator');
 const reviewer = await gm('reviewer');
 
@@ -94,11 +107,12 @@ try {
   const matchID = mmResps[3].match_id;
   const roomID = mmResps[3].room_id;
 
-  // 3. Connect 4 WS peers (player[1] goes through Player Nginx /v1/realtime/ws upgrade proxy).
+  // 3. Connect 4 WS peers (player[1] goes through Player Nginx /v1/realtime/ws upgrade proxy) using hello frame.
   const conns = [];
   for (let i = 0; i < 4; i++) {
     const wsRoot = i === 1 ? playerWSBase : apiWSBase;
-    const c = await connectWS(`${wsRoot}/v1/realtime/ws?ticket=${encodeURIComponent(mmResps[i].ticket)}`);
+    const c = await connectWS(`${wsRoot}/v1/realtime/ws`);
+    c.ws.send(JSON.stringify({ type: 'hello', ticket: mmResps[i].ticket, last_seq: 0 }));
     const welcome = await c.nextFrame();
     assert.equal(welcome.type, 'welcome');
     assert.equal(welcome.recovery_mode, 'fresh');
@@ -146,7 +160,7 @@ try {
   assert.equal(Number(sqlOut[2]), 1, 'expected RuleCore C++20 arena-v1 verification=1');
 
   // Verify idempotent duplicate settlement returns duplicate: true.
-  const dup = await api('/internal/realtime/settle', 'POST', {
+  const dup = await internalPost('/internal/realtime/settle', {
     match_id: matchID,
     game_id: 'sky-island',
     room_id: roomID,
