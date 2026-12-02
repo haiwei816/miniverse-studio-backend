@@ -1,8 +1,6 @@
 // Thin transport: one place that knows about the GM bearer token, session
 // expiry and the optional demo fixtures (?demo=1) used for UI work offline.
 
-import { isDesktop, desktopFetch } from "./desktop.js";
-
 let token = "";
 let hasSession = false;
 let unauthorized = () => {};
@@ -40,30 +38,20 @@ export function installDemo(handler) {
 export async function request(path, { method = "GET", body, expectJson = false, signal, skipUnauthorized = false } = {}) {
   if (demo) return demo(path, { method, body });
   const upperMethod = String(method || "GET").toUpperCase();
-  const desktop = isDesktop();
   const headers = {
     "Content-Type": "application/json",
     ...(token ? { Authorization: "Bearer " + token } : {}),
-    ...(!desktop && upperMethod !== "GET" && upperMethod !== "HEAD" ? { "X-MiniVerse-CSRF": "1" } : {}),
+    ...(upperMethod !== "GET" && upperMethod !== "HEAD" ? { "X-MiniVerse-CSRF": "1" } : {}),
   };
   let response;
   try {
-    // Desktop shell: the request goes through Rust, so no CORS preflight and
-    // the API stays on 127.0.0.1 only. Web build uses same-origin HttpOnly cookies.
-    response = desktop
-      ? await desktopFetch(path, {
-          method: upperMethod,
-          headers,
-          body: body === undefined ? undefined : JSON.stringify(body),
-          signal,
-        })
-      : await fetch(path, {
-          method: upperMethod,
-          credentials: "same-origin",
-          headers,
-          body: body === undefined ? undefined : JSON.stringify(body),
-          signal,
-        });
+    response = await fetch(path, {
+      method: upperMethod,
+      credentials: "same-origin",
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
+    });
   } catch (e) {
     if (e && e.name === "AbortError") throw e;
     throw new ApiError("network_error", 0);

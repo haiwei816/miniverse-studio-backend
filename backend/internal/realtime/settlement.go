@@ -37,9 +37,9 @@ type Settler interface {
 	Settle(ctx context.Context, req SettlementRequest) error
 }
 
-// DirectSettler settles directly through an embedded *gamebackend.Service instance.
+// DirectSettler settles directly through an embedded BackendPort implementation.
 type DirectSettler struct {
-	GameBackend *gamebackend.Service
+	GameBackend BackendPort
 }
 
 func (d *DirectSettler) Settle(ctx context.Context, req SettlementRequest) error {

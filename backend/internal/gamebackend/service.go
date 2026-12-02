@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/go-sql-driver/mysql"
+	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 	"io"
 	"log/slog"
@@ -217,6 +218,12 @@ func (s *Service) RegisterPostInit(fn func()) {
 
 func (s *Service) DBHandle() *sql.DB                         { return s.DB }
 func (s *Service) TelemetryRecorder() *telemetry.Recorder    { return s.Telemetry }
+func (s *Service) RedisClient() *redis.Client {
+	if s == nil || s.Redis == nil {
+		return nil
+	}
+	return s.Redis.Raw()
+}
 func (s *Service) IsSandbox() bool                           { return s.Sandbox }
 func (s *Service) PersistOps() bool                          { return s.PersistOpsEvents }
 func (s *Service) WakeOutbox() {

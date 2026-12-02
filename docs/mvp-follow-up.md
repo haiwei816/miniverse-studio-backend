@@ -2,7 +2,7 @@
 
 更新日期：2026-11-06。核对基线：`codex/s0-s12-mvp`，提交 `40aef70`。
 
-当前交付为 Go/MySQL 后端、Godot SDK、GM 网页及 C++ 规则样例组成的本地 sandbox MVP。现有执行记录见 [验收记录](verification/RESULTS.md)；真实渠道、真实 AI、远端 CI 和生产部署需分别验收。本清单是后续工作安排，未勾选项均不表示已经实现或通过验证。
+当前交付为 Go/MySQL 后端、Godot SDK、GM 网页及 C++ 规则样例组成的本地 sandbox MVP。现有修复与验收记录见 [代码审查与修复记录](verification/CODE_REVIEW_FIXES.md)；真实渠道、真实 AI、远端 CI 和生产部署需分别验收。本清单是后续工作安排，未勾选项均不表示已经实现或通过验证。
 
 ## 1. 推进顺序
 

@@ -51,3 +51,19 @@
 - `TestMatchmakerSweepsExpiredQueuesAndAssignments`（[realtime_test.go](file:///d:/MVP/miniverse-studio-backend/backend/internal/realtime/realtime_test.go)）：验证超时孤儿队列与过期票据映射自动驱逐。
 - `TestWSOriginValidationAndSettleFailureTelemetry`（[realtime_test.go](file:///d:/MVP/miniverse-studio-backend/backend/internal/realtime/realtime_test.go)）：验证跨域 `Origin` 在生产模式拦截、Sandbox 回环放行，及结算失败产生 `realtime_settle_failed` 遥测事件。
 - 全仓检查：`go test -count=1 ./...`（含 `goleak.VerifyTestMain`）、`go vet ./...`、`node scripts/integration.mjs`（单次连续 14/14 通过）及双端 Vite 构建。
+
+---
+
+## 本轮深度加固与对齐修复（WP1–WP9）
+
+| WP | 问题 → 根因 → 修复 | 验证命令 |
+| --- | --- | --- |
+| **WP1** | **玩家可自定义奖励与默认密钥回退** → `MatchRequest`/`CreateRoomRequest` 暴露 `reward_item`/`winner_reward`/`board_id`/`season`，非 sandbox 默认使用硬编码密钥且暴露 `Seed`/URL 查询票据 → 改用 `json:"-"` 与共享策略 `gamebackend.DefaultRealtimeRewardPolicy` / `realtime.DefaultRewardPolicy`，非 sandbox 强制校验 32/16 字符密钥并禁止 URL `?ticket=` 鉴权与 `Seed` 下发，长度限定 `[20, 2400]` | `go test -count=1 ./internal/realtime/... ./internal/config/...` |
+| **WP2** | **结算强校验绕过与排行榜丢失更新** → 原入口跳过自带 `rulecore_verified`、不核对 `Results`/最高分与 C++ 复算结果，且先查后写存在并发丢失更新 → 剥离入参 `rulecore_verified`，强约束 `ActionLog`/`Results`/`StateHashUint64`/`cppScore`，拒绝篡改局且零发奖，非 sandbox RuleCore 不可用返回 503，改用 `ON DUPLICATE KEY UPDATE reached_at=IF(...), score=GREATEST(...)` | `go test -count=1 ./internal/gamebackend/...` |
+| **WP3** | **Room Actor 阻塞同步结算重试** → `finishAndSettle` 在房服主循环内同步重试易丢失与卡顿 → 抽离异步 `SettlementDispatcher`（1024 缓冲 + Redis `mv:rt:settle:pending/processing/dead` `LMOVE` 持久化重试与启动恢复 + 无 Redis 退化退避），清理 `DisconnectGrace`/`offline` 死代码 | `go test -count=1 ./internal/realtime/...` |
+| **WP4** | **WS 输入无流控、重复序列化、假增量与粗糙 tick 指标** → `readPump` 未限速、每连接重复 Marshal、每帧全量下发且仅粗粒度毫秒计数 → 增加令牌桶限速（40/s, burst 60, >200 踢断 `input_flood`）、`TrySendRaw` 单次 Marshal、`LastInputSeq` 确认、真增量帧（每 20 tick 关键帧 + `OrbsAdded`/`OrbsRemoved`）与 8192 环形微秒采样（`room_tick_p50_us`/`p99_us`/`max_us`） | `go test -count=1 ./internal/realtime/... ./internal/telemetry/...` |
+| **WP5** | **独立房服 `cmd/roomserver` 无真实调度与跨节点摘流** → 分配与摘流仅限单机实例 → 新增 `allocator.PickInstance`、心跳暴露 `internal_url`/`public_ws_url`、`REALTIME_ALLOCATION=local\|remote\|auto`、`CreateInternalRoom` 与跨实例 `RequestInstanceDrain` HTTP 转发，补齐 `REDIS_PASSWORD`/`REDIS_DB` | `go test -count=1 ./internal/realtime/...` |
+| **WP6** | **Fencing Token 未落库消费与 Redis Cluster 跨 slot 风险** → 仅产生递增值未在 SQL 校验且键与 `:fence` 无 hash tag → 统一 `slotKey` `{key}` 保证同 slot；新增迁移 `029_board_settle_fence.sql`（schema v29），在 `settleBoardTx` 首句通过 `settle_fence < ?` 拒绝陈旧写 | `go test -count=1 ./internal/lock/... ./internal/gamebackend/...` |
+| **WP7** | **AI Eval 存在重复凑数与提示词暗号** → 原 84 条存在模板重复、`[eval:...]` 暗号泄漏及不准确 Token 口径 → 迁移至独立 `testdata/golden.jsonl`（64 条去重、无暗号、12 条无敏感词语义改写），改由带外 `mock_scenario` 路由并区分 `prompt_tokens_estimated` 与 live `usage` | `cd backend && go run ./cmd/eval -mode ci-mock -out ../docs/verification/gateway-regression-eval.json` |
+| **WP8** | **压测持续时间过短与缺少热点冲突/爬坡验证** → 原短跑未排除预热且仅单档 WS 规模 → 改为 10s warmup + 60s 稳态压测，新增 16 并发同 8 人热键 409 冲突重试压测，拆分 `tick_frames`/`pong_frames` 并完成 20→100→250 房千人爬坡 | `cd backend && go run ./cmd/bench -url http://127.0.0.1:18080 -duration 60s -warmup 10s -rt-rooms 20,100,250` |
+| **WP9** | **实时包耦合具体结构体与陈旧产物清理** → `realtime` 依赖 `*gamebackend.Service` 且留存桌面胶水与过时文档 → 定义 `realtime.BackendPort` 解耦；移除 `desktop.js` 与陈旧验证文件，`.gitignore` 纳入 `/work/` | `cd backend && go test -count=1 ./...` & 前端 `npm test && npm run build` |

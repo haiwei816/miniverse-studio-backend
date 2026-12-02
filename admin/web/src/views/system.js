@@ -3,7 +3,6 @@ import { request, probeHealth } from "../api.js";
 import { errorText, actionLabel, relative, stamp, healthBadges, count } from "../format.js";
 import { Icon } from "../components/icons.js";
 import { notify, Empty, ErrorBox, SkeletonRows } from "../components/ui.js";
-import { isDesktop, apiBase, setApiBase } from "../desktop.js";
 
 export const SystemView = defineComponent({
   name: "SystemView",
@@ -21,9 +20,6 @@ export const SystemView = defineComponent({
     const failures = ref([]);
     const failuresError = ref("");
     const loading = ref(false);
-    const desktop = isDesktop();
-    const base = ref(apiBase());
-    const saved = ref(false);
     let generation = 0;
     let activeAbort = null;
 
@@ -91,17 +87,6 @@ export const SystemView = defineComponent({
       await Promise.all([loadHealth(), loadData()]);
     }
 
-    function saveBase() {
-      try {
-        base.value = setApiBase(base.value);
-        saved.value = true;
-        notify("接口地址已保存，刷新后生效", "success");
-      } catch (e) {
-        saved.value = false;
-        notify(errorText((e && e.code) || "invalid_api_base"), "error");
-      }
-    }
-
     function diagnoseEvent(row) {
       emit("diagnose", {
         player_id: row.player_id || "",
@@ -142,8 +127,8 @@ export const SystemView = defineComponent({
 
     return {
       health, healthLoading, telemetry, telemetryError, snap, opsEvents, filteredOpsEvents, opsError, opsFilter,
-      failures, failuresError, loading, desktop, base, saved,
-      apiBadge, readyBadge, load, loadHealth, loadData, saveBase, diagnoseEvent, actionLabel, relative, stamp, count,
+      failures, failuresError, loading,
+      apiBadge, readyBadge, load, loadHealth, loadData, diagnoseEvent, actionLabel, relative, stamp, count,
     };
   },
   template: `
@@ -183,24 +168,13 @@ export const SystemView = defineComponent({
       </article>
 
       <article class="card">
-        <div class="card-head"><div class="card-title">接入信息</div><div class="card-note">{{ desktop ? '桌面客户端' : '浏览器' }}</div></div>
+        <div class="card-head"><div class="card-title">接入信息</div><div class="card-note">浏览器</div></div>
         <div class="card-body">
           <dl class="kv">
             <div><dt>当前游戏</dt><dd class="mono">{{ gameName ? gameName + ' (' + game + ')' : game }}</dd></div>
             <div><dt>角色</dt><dd>{{ role }}</dd></div>
             <div v-if="snap"><dt>迁移版本</dt><dd class="mono">v{{ snap.schema_version }}</dd></div>
           </dl>
-          <template v-if="desktop">
-            <hr class="hr" />
-            <label class="field">
-              <span class="field-label">API 地址</span>
-              <input class="input mono" v-model="base" placeholder="http://127.0.0.1:18080" />
-            </label>
-            <div class="toolbar" style="margin-top:8px">
-              <button class="btn btn-ghost btn-sm" @click="saveBase">保存</button>
-              <span class="small muted">修改后需要重新登录</span>
-            </div>
-          </template>
         </div>
       </article>
     </div>

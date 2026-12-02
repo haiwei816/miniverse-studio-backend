@@ -19,7 +19,7 @@ import (
 )
 
 type ServiceConfig struct {
-	GameBackend     *gamebackend.Service
+	GameBackend     BackendPort
 	Settler         Settler
 	Telemetry       *telemetry.Recorder
 	Redis           *redis.Client
@@ -54,8 +54,8 @@ func New(cfg ServiceConfig) *Service {
 	if cfg.Telemetry == nil && cfg.GameBackend != nil {
 		cfg.Telemetry = cfg.GameBackend.TelemetryRecorder()
 	}
-	if cfg.Redis == nil && cfg.GameBackend != nil && cfg.GameBackend.Redis != nil {
-		cfg.Redis = cfg.GameBackend.Redis.Raw()
+	if cfg.Redis == nil && cfg.GameBackend != nil {
+		cfg.Redis = cfg.GameBackend.RedisClient()
 	}
 	if cfg.MaxDrainTimeout <= 0 {
 		cfg.MaxDrainTimeout = 10 * time.Second

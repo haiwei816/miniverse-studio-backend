@@ -118,4 +118,3 @@ node scripts/integration.mjs
 - [HTTP / WS 接口契约（docs/api.md）](file:///d:/MVP/miniverse-studio-backend/docs/api.md)
 - [C++20 RuleCore 确定性规则引擎（docs/rulecore.md）](file:///d:/MVP/miniverse-studio-backend/docs/rulecore.md)
 - [背包库存、邮件与流水账本（docs/mail-inventory.md）](file:///d:/MVP/miniverse-studio-backend/docs/mail-inventory.md)
-- [历史里程碑验收记录（docs/verification/RESULTS.md）](file:///d:/MVP/miniverse-studio-backend/docs/verification/RESULTS.md)

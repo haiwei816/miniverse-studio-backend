@@ -14,7 +14,6 @@ import { OpsAgentView } from "./views/ops_agent.js";
 import { SystemView } from "./views/system.js";
 import { PublishingView } from "./views/publishing.js";
 import { CommandPalette } from "./views/palette.js";
-import { isDesktop, onTrayAction, notifyNative } from "./desktop.js";
 
 const NAV = [
   { id: "publishing", label: "发行", icon: "operations", title: "游戏发行", sub: "编辑资料、提交审核，将游戏发布到玩家平台" },
@@ -61,7 +60,6 @@ const app = createApp({
     let awardSeq = 0;
     let diagnoseSeq = 0;
 
-    const desktop = isDesktop();
     const current = computed(() => NAV.find((n) => n.id === view.value) || NAV[0]);
     const gameName = computed(() => {
       const found = games.value.find((g) => g.game_id === game.value);
@@ -115,13 +113,8 @@ const app = createApp({
       busy.value = true;
       try {
         const session = await request("/gm/login", { method: "POST", body: { username: username.value, password: password.value }, skipUnauthorized: true });
-        if (desktop) {
-          setToken(session.access_token);
-          token.value = session.access_token;
-        } else {
-          setToken("");
-          token.value = "";
-        }
+        setToken("");
+        token.value = "";
         setSessionActive(true);
         const list = await request("/gm/games");
         const parsedGames = Array.isArray(list) ? list : [];
@@ -238,43 +231,7 @@ const app = createApp({
       if (signedIn.value && game.value) tick.value++;
     });
 
-    // Desktop shell: tray menu items arrive as events, and a slow poll turns
-    // new pending work into a native notification instead of a silent badge.
-    let poll = null;
-    if (desktop) {
-      document.documentElement.dataset.shell = "desktop";
-      onTrayAction((action) => {
-        if (action === "award") {
-          go("operations");
-          paletteOpen.value = true;
-        }
-        if (action === "refresh") refresh();
-        if (action === "overview") go("overview");
-      });
-      onMounted(() => {
-        let last = null;
-        poll = setInterval(async () => {
-          if (!signedIn.value || !game.value || document.hidden) return;
-          try {
-            const data = await request(`/gm/games/${encodeURIComponent(game.value)}/overview`);
-            const pending = data.totals.requests_pending;
-            if (last !== null && pending > last) {
-              notifyNative("有新的待审申请", `${gameName.value} · 当前 ${pending} 条待处理`);
-            }
-            last = pending;
-          } catch {
-            /* polling is best effort */
-          }
-        }, 60000);
-      });
-      onBeforeUnmount(() => poll && clearInterval(poll));
-    }
-
     onMounted(async () => {
-      if (desktop) {
-        document.documentElement.dataset.shell = "desktop";
-        return;
-      }
       try {
         const me = await request("/gm/me", { skipUnauthorized: true });
         if (me && me.username) {
@@ -296,7 +253,7 @@ const app = createApp({
 
     return {
       token, signedIn, role, signedInUser, username, password, busy, games, game, view, tick, menuOpen, mobileNavOpen, paletteOpen,
-      playerQuery, playerQuerySeq, awardTarget, opsAgentTarget, publishingDirty, pendingLeave, themeMode, themeIcon, desktop, current, NAV, gameName,
+      playerQuery, playerQuerySeq, awardTarget, opsAgentTarget, publishingDirty, pendingLeave, themeMode, themeIcon, current, NAV, gameName,
       login, logout, go, selectGame, refresh, openPlayer, openAward, openDiagnose, confirmLeave, cycleTheme,
     };
   },
@@ -383,7 +340,7 @@ const app = createApp({
       <div class="wrap">
         <header class="topbar">
           <div>
-            <div class="eyebrow">{{ desktop ? 'DESKTOP' : 'WEB' }} · {{ gameName || game || '未分配游戏' }}</div>
+            <div class="eyebrow">WEB · {{ gameName || game || '未分配游戏' }}</div>
             <h1 class="page-title">{{ current.title }}</h1>
             <p class="page-sub">{{ current.sub }}</p>
           </div>
