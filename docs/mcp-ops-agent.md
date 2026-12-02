@@ -70,8 +70,8 @@ MiniVerse Studio Backend 内置符合 **MCP JSON-RPC 2.0**（`protocolVersion: "
 > 系统已统一接入四钩子安全 AI 网关（`internal/aigateway`：PII 脱敏与注入拦截、Schema/OPA 策略与死循环熔断、合法 JSON 裁剪、Groundedness 幻觉降级），并在 `POST /gm/games/{game}/ops-agent/diagnose/stream` 提供 SSE 流式诊断推送。
 >
 > ### 评测说明（`cmd/eval` 双模式）
-> - `go run ./cmd/eval -mode=ci-mock`：84 条确定性安全网关回归测试（仅验证 4 钩子拦截、Schema 校验、PII 脱敏与渐进式检索 Token 消融，**不代表真实 LLM 能力评测**；输出参见 [gateway-regression-eval.json](file:///d:/MVP/miniverse-studio-backend/docs/verification/gateway-regression-eval.json)）。
-> - `EVAL_LLM_BASE_URL=... EVAL_LLM_MODEL=... EVAL_LLM_API_KEY=... go run ./cmd/eval -mode=live`：接入真实 OpenAI/Anthropic 兼容大模型执行 84 条端到端 Ops Agent 评测。
+> - `go run ./cmd/eval -mode=ci-mock -out ../docs/verification/gateway-regression-eval.json`：64 条去重黄金集（`testdata/golden.jsonl`，零 `[eval:...]` 暗号，含 12 条不含敏感词的语义改写越狱，由带外 `mock_scenario` 路由）用于回归测试 4 钩子安全网关（**不代表真实 LLM 能力评测**）；最新实测通过率 `62/64 (96.88%)`、安全拦截率 `93.55%`（2 条纯文本改写逃逸正则 Hook 1 并记入 `failed_cases`）、估算提示词 Token（`utf8_bytes_div_3_estimate`）由 `69,902` 降至 `41,405`（`-40.77%`），见 [gateway-regression-eval.json](file:///d:/MVP/miniverse-studio-backend/docs/verification/gateway-regression-eval.json)。
+> - `EVAL_LLM_BASE_URL=... EVAL_LLM_MODEL=... EVAL_LLM_API_KEY=... go run ./cmd/eval -mode=live -repeat=3`：以 `temperature=0` 对真实 OpenAI/Anthropic 兼容大模型重复执行 3 轮 64 条端到端 Ops Agent 评测并记录上游真实 `usage.prompt_tokens`（需提供外部密钥，默认产出 `docs/verification/ai-eval-live-<model>.json`）。
 
 ### 3.2 只读资源（3 个）
 

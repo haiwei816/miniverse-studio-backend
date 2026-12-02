@@ -136,7 +136,7 @@ try {
   let p1State = { initialized: false, players: [], orbs: [] };
   for (let i = 0; i < 4; i++) {
     const wsRoot = i === 1 ? playerWSBase : apiWSBase;
-    const c = await connectWS(`${wsRoot}/v1/realtime/ws`);
+    const c = await connectWS(mmResps[i].ws_url || `${wsRoot}/v1/realtime/ws`);
     c.ws.send(JSON.stringify({ type: 'hello', ticket: mmResps[i].ticket, last_seq: 0 }));
     const welcome = await c.nextFrame();
     assert.equal(welcome.type, 'welcome');
@@ -161,7 +161,7 @@ try {
   conns[1].ws.close();
   await new Promise((r) => setTimeout(r, 180));
 
-  const reConn = await connectWS(`${playerWSBase}/v1/realtime/ws`);
+  const reConn = await connectWS(mmResps[1].ws_url || `${playerWSBase}/v1/realtime/ws`);
   reConn.ws.send(JSON.stringify({ type: 'hello', ticket: mmResps[1].ticket, last_seq: lastSeq }));
   const reWelcome = await reConn.nextFrame();
   assert.equal(reWelcome.type, 'welcome');

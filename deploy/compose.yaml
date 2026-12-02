@@ -100,7 +100,7 @@ services:
     image: miniverse-api:local
     logging: *bounded_logs
     profiles: [realtime]
-    command: ["/app/roomserver"]
+    entrypoint: ["/app/roomserver"]
     environment:
       APP_ENV: ${APP_ENV:-sandbox}
       HTTP_HOST: 0.0.0.0

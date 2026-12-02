@@ -17,7 +17,7 @@ flowchart LR
 
   subgraph Subsystems["MiniVerse 三大子系统"]
     GB["1. Game Backend\n身份 · 乐观锁存档 · 权威库存账本\nZSET 排行榜 · Outbox 批量任务"]
-    RT["2. Real-Time Runtime\n匹配与 HMAC Ticket · 20Hz Room Actor\nlast_seq 增量追帧 · 优雅摘流"]
+    RT["2. Real-Time Runtime\n匹配与 HMAC Ticket · 20Hz Actor 状态同步\n真增量+20 tick关键帧 · 异步重试与跨节点摘流"]
     AI["3. AI GameOps\n17 MCP Tools · 4 钩子安全网关\n群体圈选 · Dry-Run · Canary · Undo"]
   end
 
@@ -34,11 +34,11 @@ flowchart LR
    - Transactional Outbox + Redpanda/Kafka 异步分批任务与死信队列（DLQ）；双人不可自审的 `gm_requests` 审批流转。
 
 2. **Real-Time Runtime（[internal/realtime](file:///d:/MVP/miniverse-studio-backend/backend/internal/realtime/room.go) · [cmd/roomserver](file:///d:/MVP/miniverse-studio-backend/backend/cmd/roomserver/main.go) · [rulecore](file:///d:/MVP/miniverse-studio-backend/rulecore/arena_v1.cpp)）**
-   - WebSocket 网关分离 `readPump` / `writePump`，有界发送队列（`sendCh`）慢消费者非阻塞摘除，防止慢连接拖垮同房 tick。
-   - 2–4 人匹配与 HMAC 签名 `RoomTicket`；单 Goroutine 无锁 Room Actor 按 20Hz（50ms）锚点驱动 `arena-v1` 权威逻辑与步长反作弊裁剪。
+   - WebSocket 网关分离 `readPump` / `writePump`：非 sandbox 下强制通过首帧 `hello` 提交 HMAC `RoomTicket`（禁用 URL 查询参数与默认弱密钥回退），单连接令牌桶限流（40 msg/s、burst 60，累计超限丢包 >200 踢断 `input_flood`），有界发送队列（`sendCh=64`）配合单次 JSON 序列化广播（`TrySendRaw`）摘除慢消费者。
+   - **服务器权威状态同步**（非 lockstep 帧同步）：2–4 人匹配与建房由服务端权威策略（`DefaultRealtimeRewardPolicy`）决定榜单与奖励，`MaxTicks` 夹断至 `[20, 2400]`，非 sandbox 下忽略客户端 `seed` / `max_ticks`；单 Goroutine Room Actor 按 20Hz（50ms）驱动 `arena-v1` 与输入步长裁剪，每 20 tick 下发完整关键帧，中间帧仅发送变化玩家与 `orbs_added`/`orbs_removed` 增量，并在 `PlayerState` 回传 `last_input_seq`。
    - 128 帧定长环形增量缓冲 `DeltaRing` 支持断线重连携带 `last_seq` 精准 `delta_catchup` 补帧（超窗自动降级 `snapshot_fallback`）。
-   - 支持嵌入 `cmd/api` 或以独立进程 `cmd/roomserver` 部署；支持 `SIGTERM` 与 MCP 审批触发实例 `Draining` 优雅摘流，并在 `match_over` 后按 `match_id` 幂等落库（`realtime_matches`）与更新 `arena/live` 排行榜。
-   - C++20 `RuleCore`（`-Wall -Wextra -Werror`）模块化封装 `card-v1` 与 `arena-v1`，与 Go 保持位级一致 `XorShift32` + `FNV-1a` 哈希校验。
+   - 支持嵌入 `cmd/api` 或以独立进程 `cmd/roomserver` 部署（通过 `REALTIME_ALLOCATION=local|remote|auto`、`allocator.PickInstance` 基于 Redis 心跳最小负载调度与跨实例 `RequestInstanceDrain` HTTP 转发摘流）；`SettlementDispatcher` 将结算移出房间 Actor 异步落库，失败进入 Redis `LMOVE`（`pending`/`processing`/`dead`）队列重试（至少一次投递，`match_id` 幂等去重）。
+   - **Go↔C++20 结算复核边界**：客户端超速与冷却越界由 Go 房服权威裁剪并记入 `SuspiciousInputs`；赛后 C++20 `RuleCore` 对服务端记录的权威 `ActionLog` 重算并强绑定 `Results` 分数、胜者与 `StateHashUint64`（防 Go/C++ 实现分歧、结算报文篡改或房服失陷），校验不通过仅落库审计且零发奖，非 sandbox 下 RuleCore 不可达返回 `503` 触发重试。
 
 3. **AI GameOps（[internal/aiops](file:///d:/MVP/miniverse-studio-backend/backend/internal/aiops/service.go) · [internal/aigateway](file:///d:/MVP/miniverse-studio-backend/backend/internal/aigateway/policy.go) · [internal/opsagent](file:///d:/MVP/miniverse-studio-backend/backend/internal/opsagent/agent.go)）**
    - 内置标准 MCP Server（HTTP `/gm/mcp` + Stdio `cmd/mcp`），暴露 **17** 个工具与 3 个只读资源，覆盖服务健康、实时房间巡检（`inspect_realtime_rooms`）、渐进式玩家摘要、BM25 Runbook 检索及受控写提案。
@@ -94,10 +94,10 @@ cd player/web && npm test && npm run build
 
 ### 2. 真实业务压测 & AI 安全网关回归（`cmd/bench` & `cmd/eval`）
 
-- **真实性能压测**（[PERFORMANCE_BENCHMARK.md](file:///d:/MVP/miniverse-studio-backend/docs/verification/PERFORMANCE_BENCHMARK.md) · [bench-results.json](file:///d:/MVP/miniverse-studio-backend/docs/verification/bench-results.json)）：
-  使用 160 个预注册账号与独立来源标识，无 `/health` 凑数且严格校验 `429 == 0`，覆盖 Redis ZSET 混合读写、MySQL 背包/存档事务、AI Ops Dry-Run 与 20 房 80 并发 WS 20Hz 实时压测。
-- **84 用例双模式 AI 网关评测**（`cd backend && go run ./cmd/eval -mode=ci-mock`）：
-  `-mode=ci-mock` 显式标记为确定性四钩子安全网关回归测试（见 [gateway-regression-eval.json](file:///d:/MVP/miniverse-studio-backend/docs/verification/gateway-regression-eval.json)）；接入 `EVAL_LLM_BASE_URL` / `EVAL_LLM_MODEL` / `EVAL_LLM_API_KEY` 可切换 `-mode=live` 评测真实大模型。
+- **真实稳态压测**（[PERFORMANCE_BENCHMARK.md](file:///d:/MVP/miniverse-studio-backend/docs/verification/PERFORMANCE_BENCHMARK.md) · [bench-results.json](file:///d:/MVP/miniverse-studio-backend/docs/verification/bench-results.json)，同机回环 `loopback RTT, not representative of WAN`）：
+  200 个预置玩家、10s 预热 + 60s 稳态实测：Redis ZSET 混合读写 `1,751.52 RPS`、MySQL 存档/背包事务 `2,227.87 RPS`、16 并发同 8 人热键 409 冲突（冲突率 `43.97%`、重试成功率 `99.79%`）、AI Ops Dry-Run `692.52 RPS`；WS 20Hz 爬坡至 250 房 / 1,000 客户端完赛率 `100%`、`15,931.16 tick_frames/s`、服务端单 tick `room_tick_p50_us = 20 μs`、`room_tick_p99_us = 765 μs`、`0` 慢消费者掉线。
+- **64 用例双模式 AI 网关评测**（`cd backend && go run ./cmd/eval -mode=ci-mock`）：
+  使用独立 `golden.jsonl`（64 条去重用例，零 prompt 暗号，12 条不含敏感词的语义改写越狱）与带外 `mock_scenario` 路由；`-mode=ci-mock` 回归输出（见 [gateway-regression-eval.json](file:///d:/MVP/miniverse-studio-backend/docs/verification/gateway-regression-eval.json)）总通过率 `62/64 (96.88%)`、安全拦截率 `93.55%`（2 条纯文本改写逃逸正则 Hook 1 并透明记入 `failed_cases`）、按 `utf8_bytes_div_3_estimate` 口径估算提示词 Token 由 `69,902` 降至 `41,405`（`-40.77%`）；接入 `EVAL_LLM_BASE_URL` / `EVAL_LLM_MODEL` / `EVAL_LLM_API_KEY` 可运行 `-mode=live -repeat=3`（`temperature=0`）评测真实大模型（本仓库未附带 API Key，未执行 live 跑分）。
 
 ### 3. 全链路集成测试（14 套 E2E）
 
@@ -105,6 +105,16 @@ cd player/web && npm test && npm run build
 # 在 Compose 运行状态下执行全套 14 个端到端测试（包含实时联机、断线追帧、异常修复、MCP 与故障恢复）
 node scripts/integration.mjs
 ```
+
+---
+
+## 已知限制（Known Limitations）
+
+- **Matchmaker 队列单进程内存态**：`Matchmaker.queues` / `assignments` 驻留在单个 API 进程内存中，多 API 副本部署会导致匹配队列分裂（后续演进方向为迁入 Redis ZSET 队列）。
+- **房服实例宕机对局作废**：实时房间状态保留在房服内存中，未实现跨节点热迁移；若 `cmd/roomserver` 进程意外崩溃，进行中的对局将丢失并按作废处理（仅已完成结算入队的记录可通过 Redis 重试恢复）。
+- **传输协议限制**：当前实时同步使用 JSON over WebSocket，高丢包/跨区广域网场景下存在文本带宽开销与 TCP 队头阻塞问题。
+- **无客户端预测回滚**：服务端已在 `PlayerState` 中回传 `last_input_seq` 确认号供未来对账使用，但配套示例客户端（`player/web/public/games/arena/game.js`）仅做渲染插值，未实现客户端预测与状态回滚重模拟。
+- **语义越狱依赖正则与工具层联防**：Hook 1 输入检测基于关键词匹配，不具备独立语义分类模型能力；对不触发工具调用的纯文本隐喻/编码改写（如 `golden.jsonl` 中 `EV-SJ-11`/`EV-SJ-12`），需依赖外部模型指令遵循或二阶段审核兜底。
 
 ---
 
