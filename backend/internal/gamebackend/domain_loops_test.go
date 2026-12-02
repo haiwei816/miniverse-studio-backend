@@ -257,7 +257,7 @@ func (c *domainLoopsConn) QueryContext(_ context.Context, q string, args []drive
 			return &domainLoopsRows{cols: []string{"c"}}, nil
 		}
 		if strings.Contains(q, "SELECT mode,settled") {
-			return &domainLoopsRows{cols: []string{"mode", "settled", "item", "reward_amount", "ends_at"}, values: [][]driver.Value{{b.mode, b.settled, b.item, b.reward, b.ends}}}, nil
+			return &domainLoopsRows{cols: []string{"mode", "settled", "item", "reward_amount", "ends_at", "settle_fence"}, values: [][]driver.Value{{b.mode, b.settled, b.item, b.reward, b.ends, int64(0)}}}, nil
 		}
 		if strings.Contains(q, "SELECT settled,ends_at") {
 			return &domainLoopsRows{cols: []string{"settled", "ends_at"}, values: [][]driver.Value{{b.settled, b.ends}}}, nil
@@ -409,6 +409,8 @@ func (c *domainLoopsConn) ExecContext(_ context.Context, q string, args []driver
 		c.f.grants = append(c.f.grants, args[3].Value.(string))
 		return driver.RowsAffected(1), nil
 	case strings.HasPrefix(q, "INSERT INTO inventory"), strings.HasPrefix(q, "INSERT INTO inventory_ledger"), strings.HasPrefix(q, "INSERT INTO mail"), strings.HasPrefix(q, "INSERT IGNORE INTO mail"):
+		return driver.RowsAffected(1), nil
+	case strings.HasPrefix(q, "UPDATE boards SET settle_fence=?"):
 		return driver.RowsAffected(1), nil
 	case strings.HasPrefix(q, "UPDATE boards SET frozen=TRUE,settled=TRUE"):
 		if b, ok := c.f.boards[args[1].Value.(string)+"/"+args[2].Value.(string)]; ok {

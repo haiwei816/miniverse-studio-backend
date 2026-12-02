@@ -160,6 +160,11 @@ func (d *SettlementDispatcher) handleItem(req SettlementRequest) {
 		return
 	} else {
 		d.recordFailure(req, err)
+		if IsPermanentSettleError(err) {
+			req.Attempts++
+			d.pushDead(req, err)
+			return
+		}
 	}
 	if d.rdb != nil {
 		req.Attempts++
@@ -259,34 +264,44 @@ func (d *SettlementDispatcher) retryOne() bool {
 	}
 	req.Attempts++
 	d.recordFailure(req, sErr)
+	if IsPermanentSettleError(sErr) || req.Attempts >= maxSettleRetry {
+		d.pushDead(req, sErr)
+		return false
+	}
 	nextRaw, mErr := json.Marshal(req)
 	if mErr != nil {
 		return false
 	}
 	rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer rCancel()
-	if req.Attempts >= maxSettleRetry {
-		_ = d.rdb.LPush(rCtx, settleDeadKey, string(nextRaw)).Err()
-		if d.tel != nil {
-			d.tel.RecordEvent(telemetry.Event{
-				GameID:     req.GameID,
-				Category:   "realtime_settle",
-				Method:     "INTERNAL",
-				Path:       "/internal/realtime/settle",
-				StatusCode: 500,
-				ErrorCode:  "realtime_settle_dead",
-				Detail: map[string]any{
-					"match_id": req.MatchID,
-					"room_id":  req.RoomID,
-					"attempts": req.Attempts,
-					"error":    sErr.Error(),
-				},
-			})
-		}
-	} else {
-		_ = d.rdb.LPush(rCtx, settlePendingKey, string(nextRaw)).Err()
-	}
+	_ = d.rdb.LPush(rCtx, settlePendingKey, string(nextRaw)).Err()
 	return false
+}
+
+func (d *SettlementDispatcher) pushDead(req SettlementRequest, sErr error) {
+	if d.rdb != nil {
+		if nextRaw, mErr := json.Marshal(req); mErr == nil {
+			rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = d.rdb.LPush(rCtx, settleDeadKey, string(nextRaw)).Err()
+			rCancel()
+		}
+	}
+	if d.tel != nil {
+		d.tel.RecordEvent(telemetry.Event{
+			GameID:     req.GameID,
+			Category:   "realtime_settle",
+			Method:     "INTERNAL",
+			Path:       "/internal/realtime/settle",
+			StatusCode: 500,
+			ErrorCode:  "realtime_settle_dead",
+			Detail: map[string]any{
+				"match_id": req.MatchID,
+				"room_id":  req.RoomID,
+				"attempts": req.Attempts,
+				"error":    sErr.Error(),
+			},
+		})
+	}
 }
 
 func (d *SettlementDispatcher) lremProcessing(raw string) {

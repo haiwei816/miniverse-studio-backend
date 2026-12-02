@@ -234,6 +234,9 @@ func (m *Matchmaker) QueueStatus(gameID, queueID, playerID string) (MatchTicketR
 func (m *Matchmaker) CreateRoom(ctx context.Context, req CreateRoomRequest) (MatchTicketResponse, error) {
 	req.RoomID = ""
 	req.MatchID = ""
+	if !m.cfg.Sandbox {
+		req.Players = nil
+	}
 	m.mu.Lock()
 	m.sweepExpiredLocked(m.now())
 	m.mu.Unlock()

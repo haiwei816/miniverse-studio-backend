@@ -253,6 +253,55 @@ func TestSettleRealtimeMatchVerificationAndScoreMonotonicity(t *testing.T) {
 		}
 	})
 
+	t.Run("solo 1-player practice records score without item grant", func(t *testing.T) {
+		f := newRTSettleFixture()
+		db := sql.OpenDB(f)
+		defer db.Close()
+		s := New(db, false)
+		s.RuleCoreAddr = startArenaStubRuleCore(t, 25, goldenHash)
+		defer s.Close()
+
+		_, err := s.SettleRealtimeMatch(context.Background(), RealtimeMatchSettlement{
+			MatchID: "mt-solo", GameID: "sky-island", RoomID: "rm-solo", InstanceID: "rt-1",
+			Seed: 1, TickCount: 2, WinnerID: "p1", StateHashUint64: goldenHash,
+			ActionLog: []uint32{1, 0, 0}, Results: []RealtimePlayerResult{{PlayerID: "p1", Score: 25, Rank: 1}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(f.grants) != 0 {
+			t.Fatalf("expected zero item grants for 1-player solo practice, got %v", f.grants)
+		}
+		if got := f.scores["sky-island/arena/live/p1"]; got != 25 {
+			t.Fatalf("expected solo score 25 persisted, got %d", got)
+		}
+	})
+
+	t.Run("2-player match grants winner reward", func(t *testing.T) {
+		f := newRTSettleFixture()
+		db := sql.OpenDB(f)
+		defer db.Close()
+		s := New(db, false)
+		s.RuleCoreAddr = startArenaStubRuleCore(t, 50, goldenHash)
+		defer s.Close()
+
+		_, err := s.SettleRealtimeMatch(context.Background(), RealtimeMatchSettlement{
+			MatchID: "mt-2p", GameID: "sky-island", RoomID: "rm-2p", InstanceID: "rt-1",
+			Seed: 1, TickCount: 1, WinnerID: "p1", StateHashUint64: goldenHash,
+			ActionLog: []uint32{2, 0, 0},
+			Results: []RealtimePlayerResult{
+				{PlayerID: "p1", Score: 50, Rank: 1},
+				{PlayerID: "p2", Score: 10, Rank: 2},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(f.grants) != 1 || f.grants[0] != "rt:mt-2p" {
+			t.Fatalf("expected rt:mt-2p winner grant for 2p match, got %v", f.grants)
+		}
+	})
+
 	t.Run("rulecore unreachable outside sandbox returns 503", func(t *testing.T) {
 		f := newRTSettleFixture()
 		db := sql.OpenDB(f)

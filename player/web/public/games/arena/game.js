@@ -115,11 +115,12 @@
     if (ws) ws.close();
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
     const url = ticketInfo.ws_url || `${proto}${location.host}${ticketInfo.ws_path}`;
+    const resumeSeq = useSeq && state.initialized ? lastSeq : 0;
 
-    setStatus(useSeq ? `正在基于 seq=${lastSeq} 重连…` : '正在连接 WebSocket…');
+    setStatus(resumeSeq > 0 ? `正在基于 seq=${resumeSeq} 重连…` : '正在连接 WebSocket…');
     ws = new WebSocket(url);
     ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'hello', ticket: ticketInfo.ticket, last_seq: useSeq ? lastSeq : 0 }));
+      ws.send(JSON.stringify({ type: 'hello', ticket: ticketInfo.ticket, last_seq: resumeSeq }));
       setStatus('已连接 20Hz 房间', 'ok');
       el.btnDisconnect.disabled = false;
       el.btnSpeedHack.disabled = false;
@@ -136,6 +137,12 @@
         lastSeq = frame.seq || 0;
         el.seq.textContent = String(lastSeq);
         const missed = Array.isArray(frame.missed_frames) ? frame.missed_frames.length : 0;
+        const hasKeyframe = missed > 0 && frame.missed_frames.some((mf) => mf.keyframe);
+        if (frame.recovery_mode === 'delta_catchup' && !state.initialized && !hasKeyframe) {
+          log('冷启动缺少本地基线且未命中关键帧，回退全量快照恢复');
+          connectWS(false);
+          return;
+        }
         el.recovery.textContent = missed > 0 ? `${frame.recovery_mode} (+${missed})` : frame.recovery_mode;
         log(`welcome: mode=${frame.recovery_mode}, seq=${lastSeq}, missed=${missed}`);
         if (Array.isArray(frame.missed_frames) && missed > 0) {
@@ -214,6 +221,7 @@
       }
       ticketInfo = res;
       lastSeq = 0;
+      state = { initialized: false, players: [], orbs: [] };
       renderPos.clear();
       el.room.textContent = `${res.room_id} / ${res.match_id}`;
       log(`分配房间 ${res.room_id} (${res.players.length} 人, max_ticks=${res.max_ticks})`);

@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"miniverse/backend/internal/lock"
 	"miniverse/backend/internal/mq"
 	"net/http"
 	"strings"
@@ -297,6 +299,23 @@ func (s *Service) operationsRoutes(m *http.ServeMux) {
 			if e = decode(r, &b); e != nil {
 				return nil, e
 			}
+			var settleLease *lock.Lease
+			if action == "approve" && s.LockStore != nil {
+				var kind string
+				var raw []byte
+				reqID := r.PathValue("request")
+				if err := s.DB.QueryRowContext(r.Context(), "SELECT kind,payload FROM gm_requests WHERE game_id=? AND id=?", a.Game, reqID).Scan(&kind, &raw); err == nil && kind == "season_settle" {
+					var v SeasonSettleRequest
+					if json.Unmarshal(raw, &v) == nil && v.Board != "" && v.Season != "" {
+						lease, lErr := lock.Acquire(r.Context(), s.LockStore, fmt.Sprintf("mv:lock:settle:%s:%s:%s", a.Game, v.Board, v.Season), 10*time.Second)
+						if lErr != nil {
+							return nil, bad(409, "settle_lock_busy")
+						}
+						settleLease = lease
+						defer func() { _ = lease.Release(context.Background()) }()
+					}
+				}
+			}
 			var approvedKind string
 			var approvedRaw []byte
 			e = s.transaction(r.Context(), func(tx *sql.Tx) error {
@@ -383,7 +402,7 @@ func (s *Service) operationsRoutes(m *http.ServeMux) {
 						if e := json.Unmarshal(raw, &v); e != nil {
 							return e
 						}
-						if e := settleBoardTx(r.Context(), tx, a.Game, v.Board, v.Season, 0); e != nil {
+						if e := settleBoardTx(r.Context(), tx, a.Game, v.Board, v.Season, settleLease.FencingToken()); e != nil {
 							return e
 						}
 					case "player_ban":

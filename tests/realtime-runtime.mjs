@@ -287,6 +287,8 @@ try {
     rsConn.ws.send(JSON.stringify({ type: 'hello', ticket: rsRoom.ticket, last_seq: 0 }));
     const rsWelcome = await rsConn.nextFrame();
     assert.equal(rsWelcome.type, 'welcome');
+    const midOverview = await api('/gm/games/sky-island/realtime/overview', 'GET', undefined, operator);
+    assert.ok((midOverview.rooms || []).some((rm) => rm.room_id === rsRoom.room_id), `expected remote room ${rsRoom.room_id} in GM overview`);
     const rsOver = await rsConn.readUntil((f) => f.type === 'match_over', 10000);
     assert.equal(rsOver.match_id, rsRoom.match_id);
     rsConn.ws.close();
@@ -310,7 +312,11 @@ try {
     const rsOverview = await api('/gm/games/sky-island/realtime/overview', 'GET', undefined, operator);
     const rsInst = (rsOverview.instances || []).find((x) => x.instance_id === 'roomserver-1');
     assert.ok(rsInst && ['Draining', 'Shutdown'].includes(rsInst.state), `expected roomserver-1 Draining/Shutdown, got ${JSON.stringify(rsInst)}`);
-    console.log('Remote Roomserver Allocation, HTTPSettler & Cross-Instance Drain: PASS');
+    await api('/gm/games/sky-island/realtime/resume', 'POST', { instance_id: 'roomserver-1' }, operator);
+    const afterRSResume = await api('/gm/games/sky-island/realtime/overview', 'GET', undefined, operator);
+    const rsResumedInst = (afterRSResume.instances || []).find((x) => x.instance_id === 'roomserver-1');
+    assert.ok(rsResumedInst && rsResumedInst.state === 'Running', `expected roomserver-1 resumed to Running, got ${JSON.stringify(rsResumedInst)}`);
+    console.log('Remote Roomserver Allocation, HTTPSettler, Overview Aggregation & Cross-Instance Drain/Resume: PASS');
   }
 
   console.log('Real-Time Runtime: 4p matchmake, WS proxy, seq delta_catchup, C++20 arena-v1 verification, idempotent settlement & MCP drain: PASS');

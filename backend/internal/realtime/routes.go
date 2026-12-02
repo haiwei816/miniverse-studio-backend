@@ -10,13 +10,60 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/redis/go-redis/v9"
 )
+
+type wsIPLimiter struct {
+	mu      sync.Mutex
+	buckets map[string]tokenBucket
+}
+
+func (l *wsIPLimiter) Allow(ip string, now time.Time) bool {
+	if l == nil {
+		return true
+	}
+	if ip == "" {
+		ip = "unknown"
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.buckets == nil {
+		l.buckets = make(map[string]tokenBucket)
+	}
+	for k, b := range l.buckets {
+		if now.Sub(b.last) > 2*time.Minute {
+			delete(l.buckets, k)
+		}
+	}
+	b, ok := l.buckets[ip]
+	if !ok {
+		if len(l.buckets) >= 4096 {
+			for k := range l.buckets {
+				delete(l.buckets, k)
+				break
+			}
+		}
+		b = tokenBucket{tokens: 80, burst: 80, rate: 30, last: now}
+	}
+	allowed := b.Allow(now)
+	l.buckets[ip] = b
+	return allowed
+}
+
+func remoteAddrIP(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(remoteAddr)
+}
 
 type ServiceConfig struct {
 	GameBackend     BackendPort
@@ -42,6 +89,7 @@ type Service struct {
 	dispatcher *SettlementDispatcher
 	matchmaker *Matchmaker
 	upgrader   websocket.Upgrader
+	wsLimiter  *wsIPLimiter
 }
 
 func New(cfg ServiceConfig) *Service {
@@ -86,6 +134,7 @@ func New(cfg ServiceConfig) *Service {
 		registry:   reg,
 		dispatcher: disp,
 		matchmaker: mm,
+		wsLimiter:  &wsIPLimiter{},
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -139,7 +188,65 @@ func (s *Service) BeginDrain(ctx context.Context) error {
 
 // InspectRealtime satisfies aiops.RealtimePort.
 func (s *Service) InspectRealtime(ctx context.Context, gameID string) map[string]any {
-	return s.registry.Snapshot(ctx, gameID)
+	return s.overviewSnapshot(ctx, gameID)
+}
+
+func (s *Service) overviewSnapshot(ctx context.Context, gameID string) map[string]any {
+	snap := s.registry.Snapshot(ctx, gameID)
+	rooms, _ := snap["rooms"].([]map[string]any)
+	instances, _ := snap["instances"].([]InstanceInfo)
+	seen := make(map[string]struct{}, len(rooms))
+	for _, rm := range rooms {
+		if id, ok := rm["room_id"].(string); ok && id != "" {
+			seen[id] = struct{}{}
+		}
+	}
+	client := &http.Client{Timeout: 800 * time.Millisecond}
+	selfID := s.registry.InstanceID()
+	for _, inst := range instances {
+		if inst.InstanceID == "" || inst.InstanceID == selfID || strings.TrimSpace(inst.InternalURL) == "" {
+			continue
+		}
+		rCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+		endpoint := strings.TrimRight(inst.InternalURL, "/") + "/internal/realtime/overview"
+		if gameID != "" {
+			endpoint += "?game_id=" + url.QueryEscape(gameID)
+		}
+		req, err := http.NewRequestWithContext(rCtx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		if s.cfg.InternalSecret != "" {
+			req.Header.Set("X-Internal-Secret", s.cfg.InternalSecret)
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			var remote struct {
+				Rooms []map[string]any `json:"rooms"`
+			}
+			if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&remote) == nil {
+				for _, rm := range remote.Rooms {
+					if id, _ := rm["room_id"].(string); id != "" {
+						if _, dup := seen[id]; dup {
+							continue
+						}
+						seen[id] = struct{}{}
+					}
+					rooms = append(rooms, rm)
+				}
+			}
+			_ = resp.Body.Close()
+		}
+		cancel()
+	}
+	sort.Slice(rooms, func(i, j int) bool {
+		ri, _ := rooms[i]["room_id"].(string)
+		rj, _ := rooms[j]["room_id"].(string)
+		return ri < rj
+	})
+	snap["rooms"] = rooms
+	return snap
 }
 
 // RequestInstanceDrain satisfies aiops.RealtimePort.
@@ -153,24 +260,56 @@ func (s *Service) RequestInstanceDrain(ctx context.Context, instanceID, reason s
 	if !ok || strings.TrimSpace(inst.InternalURL) == "" {
 		return gamebackend.Bad(404, "realtime_instance_not_found")
 	}
+	_ = reason
+	return s.forwardInternalPost(ctx, strings.TrimRight(inst.InternalURL, "/")+"/internal/realtime/drain", "remote_drain_failed")
+}
+
+// RequestInstanceResume restores a local or remote Draining/Shutdown node to Running.
+// When instanceID is empty, it resumes the local instance and any draining/shutdown remote instances.
+func (s *Service) RequestInstanceResume(ctx context.Context, instanceID string) error {
+	target := strings.TrimSpace(instanceID)
+	if target == "" {
+		s.registry.Resume()
+		selfID := s.registry.InstanceID()
+		for _, inst := range s.registry.ListInstances(ctx) {
+			if inst.InstanceID == "" || inst.InstanceID == selfID || strings.TrimSpace(inst.InternalURL) == "" {
+				continue
+			}
+			if inst.State == StateDraining || inst.State == StateShutdown {
+				_ = s.forwardInternalPost(ctx, strings.TrimRight(inst.InternalURL, "/")+"/internal/realtime/resume", "remote_resume_failed")
+			}
+		}
+		return nil
+	}
+	if target == s.registry.InstanceID() {
+		s.registry.Resume()
+		return nil
+	}
+	inst, ok := s.registry.GetInstance(ctx, target)
+	if !ok || strings.TrimSpace(inst.InternalURL) == "" {
+		return gamebackend.Bad(404, "realtime_instance_not_found")
+	}
+	return s.forwardInternalPost(ctx, strings.TrimRight(inst.InternalURL, "/")+"/internal/realtime/resume", "remote_resume_failed")
+}
+
+func (s *Service) forwardInternalPost(ctx context.Context, endpoint, errCode string) error {
 	dCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(dCtx, http.MethodPost, strings.TrimRight(inst.InternalURL, "/")+"/internal/realtime/drain", nil)
+	req, err := http.NewRequestWithContext(dCtx, http.MethodPost, endpoint, nil)
 	if err != nil {
-		return gamebackend.Bad(502, "remote_drain_failed")
+		return gamebackend.Bad(502, errCode)
 	}
 	if s.cfg.InternalSecret != "" {
 		req.Header.Set("X-Internal-Secret", s.cfg.InternalSecret)
 	}
 	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
 	if err != nil {
-		return gamebackend.Bad(502, "remote_drain_failed")
+		return gamebackend.Bad(502, errCode)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return gamebackend.Bad(502, "remote_drain_failed")
+		return gamebackend.Bad(502, errCode)
 	}
-	_ = reason
 	return nil
 }
 
@@ -189,6 +328,7 @@ func (s *Service) MountAPIRoutes(m *http.ServeMux) {
 	m.HandleFunc("GET /v1/realtime/ws", s.handleWS)
 	m.HandleFunc("POST /internal/realtime/settle", s.handleInternalSettle)
 	m.HandleFunc("POST /internal/realtime/drain", s.handleInternalDrain)
+	m.HandleFunc("POST /internal/realtime/resume", s.handleInternalResume)
 }
 
 // MountRoomServerRoutes registers endpoints for a standalone cmd/roomserver node.
@@ -211,6 +351,7 @@ func (s *Service) MountRoomServerRoutes(m *http.ServeMux) {
 	})
 	m.HandleFunc("POST /internal/realtime/rooms", s.handleRoomServerCreate)
 	m.HandleFunc("POST /internal/realtime/drain", s.handleInternalDrain)
+	m.HandleFunc("POST /internal/realtime/resume", s.handleInternalResume)
 	m.HandleFunc("GET /internal/realtime/overview", func(w http.ResponseWriter, r *http.Request) {
 		if !s.authorizeInternal(r) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized_internal"})
@@ -299,7 +440,7 @@ func (s *Service) handleGMOverview(r *http.Request) (any, error) {
 	if _, err := s.cfg.GameBackend.AuthorizeGMGame(r.Context(), a, gameID, "read"); err != nil {
 		return nil, err
 	}
-	return s.registry.Snapshot(r.Context(), gameID), nil
+	return s.overviewSnapshot(r.Context(), gameID), nil
 }
 
 func (s *Service) handleGMResume(r *http.Request) (any, error) {
@@ -311,10 +452,24 @@ func (s *Service) handleGMResume(r *http.Request) (any, error) {
 	if _, err := s.cfg.GameBackend.AuthorizeGMGame(r.Context(), a, gameID, "write"); err != nil {
 		return nil, err
 	}
-	s.registry.Resume()
+	var body struct {
+		InstanceID string `json:"instance_id"`
+	}
+	if r.ContentLength != 0 {
+		if err := gamebackend.DecodeJSON(r, &body); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.RequestInstanceResume(r.Context(), body.InstanceID); err != nil {
+		return nil, err
+	}
+	instID := strings.TrimSpace(body.InstanceID)
+	if instID == "" {
+		instID = s.registry.InstanceID()
+	}
 	return map[string]any{
 		"status":      "resumed",
-		"instance_id": s.registry.InstanceID(),
+		"instance_id": instID,
 		"state":       string(s.registry.State()),
 	}, nil
 }
@@ -324,6 +479,7 @@ func (s *Service) handleRoomServerCreate(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized_internal"})
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req CreateRoomRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
@@ -354,6 +510,7 @@ func (s *Service) handleInternalSettle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gamebackend_unavailable"})
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
 	var in gamebackend.RealtimeMatchSettlement
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
@@ -361,7 +518,12 @@ func (s *Service) handleInternalSettle(w http.ResponseWriter, r *http.Request) {
 	}
 	dup, err := s.cfg.GameBackend.SettleRealtimeMatch(r.Context(), in)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		var prob gamebackend.Problem
+		if errors.As(err, &prob) {
+			writeJSON(w, prob.Status, map[string]string{"error": prob.Code})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "settlement_internal_error"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "settled", "duplicate": dup})
@@ -379,8 +541,27 @@ func (s *Service) handleInternalDrain(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Service) handleInternalResume(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeInternal(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized_internal"})
+		return
+	}
+	s.registry.Resume()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":      "resumed",
+		"instance_id": s.registry.InstanceID(),
+		"state":       string(s.registry.State()),
+	})
+}
+
 func (s *Service) handleWS(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.GameBackend != nil && !s.cfg.GameBackend.AllowRequest(s.cfg.GameBackend.ClientIP(r), time.Now()) {
+	allowed := true
+	if s.cfg.GameBackend != nil {
+		allowed = s.cfg.GameBackend.AllowRequest(s.cfg.GameBackend.ClientIP(r), time.Now())
+	} else if s.wsLimiter != nil {
+		allowed = s.wsLimiter.Allow(remoteAddrIP(r.RemoteAddr), time.Now())
+	}
+	if !allowed {
 		if s.cfg.Telemetry != nil {
 			s.cfg.Telemetry.RecordRateLimit()
 		}
@@ -433,6 +614,7 @@ func (s *Service) handleWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func readHelloFrame(ws *websocket.Conn) (string, uint64, error) {
+	ws.SetReadLimit(maxMessageSize)
 	_ = ws.SetReadDeadline(time.Now().Add(5 * time.Second))
 	_, data, err := ws.ReadMessage()
 	if err != nil {

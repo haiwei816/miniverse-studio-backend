@@ -297,8 +297,12 @@ func settleBoardTx(ctx context.Context, tx *sql.Tx, g, id, season string, fence 
 	var mode, item string
 	var settled bool
 	var amount, end int64
-	if e := tx.QueryRowContext(ctx, "SELECT mode,settled,item,reward_amount,ends_at FROM boards WHERE game_id=? AND id=? AND season=? FOR UPDATE", g, id, season).Scan(&mode, &settled, &item, &amount, &end); e != nil {
+	var curFence uint64
+	if e := tx.QueryRowContext(ctx, "SELECT mode,settled,item,reward_amount,ends_at,settle_fence FROM boards WHERE game_id=? AND id=? AND season=? FOR UPDATE", g, id, season).Scan(&mode, &settled, &item, &amount, &end, &curFence); e != nil {
 		return bad(404, "board_not_found")
+	}
+	if fence > 0 && fence <= curFence {
+		return errStaleFence
 	}
 	if settled {
 		return nil

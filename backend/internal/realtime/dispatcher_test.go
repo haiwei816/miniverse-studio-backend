@@ -278,3 +278,46 @@ func TestSettlementDispatcherRedisRetrySuccessOnFourthAttempt(t *testing.T) {
 			srv.listLen(settlePendingKey), srv.listLen(settleProcessingKey), srv.listLen(settleDeadKey))
 	}
 }
+
+type permanentFailSettler struct{ calls atomic.Int32 }
+
+func (p *permanentFailSettler) Settle(context.Context, SettlementRequest) error {
+	p.calls.Add(1)
+	return &PermanentSettleError{Err: errors.New("http_settle_status_400")}
+}
+
+func TestSettlementDispatcherPermanentErrorGoesStraightToDeadQueue(t *testing.T) {
+	srv := startMiniRESP2Server(t)
+	rdb := redis.NewClient(&redis.Options{
+		Addr:            srv.ln.Addr().String(),
+		Protocol:        2,
+		DisableIdentity: true,
+	})
+	defer rdb.Close()
+
+	settler := &permanentFailSettler{}
+	tel := telemetry.New()
+	disp := NewSettlementDispatcher(DispatcherConfig{
+		Settler:       settler,
+		Redis:         rdb,
+		Telemetry:     tel,
+		RetryInterval: 20 * time.Millisecond,
+	})
+	defer disp.Close()
+
+	disp.Submit(SettlementRequest{MatchID: "mt-perm-400", GameID: "sky-island", RoomID: "rm-perm"})
+	if err := disp.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if settler.calls.Load() != 1 {
+		t.Fatalf("expected permanent error not retried (calls=1), got %d", settler.calls.Load())
+	}
+	if srv.listLen(settlePendingKey) != 0 || srv.listLen(settleDeadKey) != 1 {
+		t.Fatalf("expected dead=1 pending=0, got dead=%d pending=%d", srv.listLen(settleDeadKey), srv.listLen(settlePendingKey))
+	}
+	deadEvents := tel.RecentEvents("sky-island", "", "", "realtime_settle_dead", 10)
+	if len(deadEvents) == 0 {
+		t.Fatal("expected realtime_settle_dead telemetry event")
+	}
+}

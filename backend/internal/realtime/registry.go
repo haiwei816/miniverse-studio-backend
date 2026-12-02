@@ -245,7 +245,8 @@ func (r *Registry) Close() {
 func (r *Registry) Snapshot(ctx context.Context, gameID string) map[string]any {
 	r.mu.RLock()
 	state := r.state
-	localRooms := make([]map[string]any, 0, len(r.rooms))
+	totalLocal := len(r.rooms)
+	localRooms := make([]map[string]any, 0, totalLocal)
 	for _, rm := range r.rooms {
 		if gameID != "" && rm.cfg.GameID != gameID {
 			continue
@@ -257,7 +258,7 @@ func (r *Registry) Snapshot(ctx context.Context, gameID string) map[string]any {
 	sort.Slice(localRooms, func(i, j int) bool {
 		return localRooms[i]["room_id"].(string) < localRooms[j]["room_id"].(string)
 	})
-	instances := r.listInstances(ctx, state, len(localRooms))
+	instances := r.listInstances(ctx, state, totalLocal)
 	var metrics telemetry.Snapshot
 	if r.tel != nil {
 		metrics = r.tel.Snapshot(nil, 0, "")

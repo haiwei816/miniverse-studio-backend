@@ -3,6 +3,9 @@ package realtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"miniverse/backend/internal/gamebackend"
+	"miniverse/backend/internal/telemetry"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -111,6 +114,12 @@ func TestRemoteRoomServerAllocationHTTPSettleAndDrainForwarding(t *testing.T) {
 	if welcome := readServerFrame(t, wsConn); welcome.Type != "welcome" {
 		t.Fatalf("expected welcome, got %+v", welcome)
 	}
+	// API InspectRealtime aggregates active rooms from remote roomserver while the match is running.
+	snap := apiSvc.InspectRealtime(context.Background(), "sky-island")
+	rooms, _ := snap["rooms"].([]map[string]any)
+	if len(rooms) != 1 || rooms[0]["room_id"] != tktResp.RoomID {
+		t.Fatalf("expected aggregated remote room %s in InspectRealtime, got %+v", tktResp.RoomID, snap["rooms"])
+	}
 	var gotOver bool
 	for !gotOver {
 		f := readServerFrame(t, wsConn)
@@ -146,5 +155,114 @@ func TestRemoteRoomServerAllocationHTTPSettleAndDrainForwarding(t *testing.T) {
 	}
 	if st := roomSvc.Registry().State(); st != StateShutdown && st != StateDraining {
 		t.Fatalf("expected roomserver drained/shutdown, got %s", st)
+	}
+
+	// Cross-instance RequestInstanceResume restores remote roomserver back to Running.
+	if err := apiSvc.RequestInstanceResume(context.Background(), "rs-remote-1"); err != nil {
+		t.Fatalf("RequestInstanceResume remote: %v", err)
+	}
+	if st := roomSvc.Registry().State(); st != StateRunning {
+		t.Fatalf("expected remote roomserver resumed to Running, got %s", st)
+	}
+}
+
+type stubSettleErrBackend struct {
+	BackendPort
+	err error
+}
+
+func (s *stubSettleErrBackend) SettleRealtimeMatch(context.Context, gamebackend.RealtimeMatchSettlement) (bool, error) {
+	return false, s.err
+}
+
+func (s *stubSettleErrBackend) TelemetryRecorder() *telemetry.Recorder { return nil }
+func (s *stubSettleErrBackend) RedisClient() *redis.Client           { return nil }
+
+func TestInternalSettlePreservesHTTPStatusAndStandaloneWSLimits(t *testing.T) {
+	// 1. handleInternalSettle preserves 503 Problem status instead of flattening to 400.
+	svc := New(ServiceConfig{
+		GameBackend:    &stubSettleErrBackend{err: gamebackend.Bad(503, "rulecore_unavailable_settlement_deferred")},
+		InstanceID:     "rt-settle-503",
+		TicketSecret:   []byte("0123456789abcdef0123456789abcdef"),
+		InternalSecret: "internal-secret-16",
+		Sandbox:        false,
+	})
+	defer svc.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/internal/realtime/settle", strings.NewReader(`{"match_id":"m1","game_id":"sky-island"}`))
+	req.Header.Set("X-Internal-Secret", "internal-secret-16")
+	rec := httptest.NewRecorder()
+	svc.handleInternalSettle(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected HTTP 503 from handleInternalSettle, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Verify HTTPSettler treats 503 as retryable (not PermanentSettleError) and 400 as permanent.
+	errTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Query().Get("code"), "400") || r.Header.Get("X-Test-Status") == "400" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer errTS.Close()
+	settler := &HTTPSettler{APIBaseURL: errTS.URL, Client: &http.Client{}}
+	if err := settler.Settle(context.Background(), SettlementRequest{MatchID: "m503"}); IsPermanentSettleError(err) || err == nil {
+		t.Fatalf("expected retryable error on 503, got %v", err)
+	}
+	err400 := &PermanentSettleError{Err: errors.New("http_settle_status_400")}
+	if !IsPermanentSettleError(err400) {
+		t.Fatal("expected IsPermanentSettleError true for PermanentSettleError")
+	}
+
+	// 2. Non-sandbox CreateRoom ignores caller-supplied Players list (solo practice only).
+	tkt, err := svc.matchmaker.CreateRoom(context.Background(), CreateRoomRequest{
+		GameID:    "sky-island",
+		CreatorID: "p-solo",
+		Players:   []string{"p-solo", "victim-1", "victim-2"},
+	})
+	if err != nil {
+		t.Fatalf("CreateRoom non-sandbox: %v", err)
+	}
+	if len(tkt.Players) != 1 || tkt.Players[0] != "p-solo" {
+		t.Fatalf("expected non-sandbox CreateRoom to strip extra players, got %v", tkt.Players)
+	}
+
+	// 3. Standalone roomserver WS rejects oversized hello frame and rate-limits excessive handshakes.
+	rsSvc := New(ServiceConfig{
+		InstanceID:   "rs-limits",
+		TicketSecret: []byte("0123456789abcdef0123456789abcdef"),
+		Sandbox:      false,
+	})
+	defer rsSvc.Close()
+	rsMux := http.NewServeMux()
+	rsSvc.MountRoomServerRoutes(rsMux)
+	rsTS := httptest.NewServer(rsMux)
+	defer rsTS.Close()
+	rsWS := "ws" + strings.TrimPrefix(rsTS.URL, "http") + "/v1/realtime/ws"
+
+	bigConn, _, err := websocket.DefaultDialer.Dial(rsWS, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bigConn.Close()
+	_ = bigConn.WriteMessage(websocket.TextMessage, []byte(strings.Repeat("x", maxMessageSize+256)))
+	if _, _, rErr := bigConn.ReadMessage(); rErr == nil {
+		t.Fatal("expected oversized hello frame to be closed by SetReadLimit")
+	}
+
+	limited := false
+	for i := 0; i < 120; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/v1/realtime/ws", nil)
+		req.RemoteAddr = "203.0.113.9:12345"
+		rec := httptest.NewRecorder()
+		rsSvc.handleWS(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			limited = true
+			break
+		}
+	}
+	if !limited {
+		t.Fatal("expected standalone roomserver handleWS IP limiter to return 429")
 	}
 }

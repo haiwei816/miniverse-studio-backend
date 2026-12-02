@@ -4,12 +4,49 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"miniverse/backend/internal/gamebackend"
 	"net/http"
 	"strings"
 	"time"
 )
+
+// PermanentSettleError marks a settlement failure caused by invalid/rejected input
+// (4xx other than 408/429) that must not be retried indefinitely.
+type PermanentSettleError struct {
+	Err error
+}
+
+func (e *PermanentSettleError) Error() string {
+	if e == nil || e.Err == nil {
+		return "permanent_settlement_error"
+	}
+	return e.Err.Error()
+}
+
+func (e *PermanentSettleError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// IsPermanentSettleError reports whether err represents a non-retryable 4xx settlement failure.
+func IsPermanentSettleError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var perm *PermanentSettleError
+	if errors.As(err, &perm) {
+		return true
+	}
+	var prob gamebackend.Problem
+	if errors.As(err, &prob) {
+		return prob.Status >= 400 && prob.Status < 500 && prob.Status != http.StatusRequestTimeout && prob.Status != http.StatusTooManyRequests
+	}
+	return false
+}
 
 // SettlementRequest holds the deterministic summary produced when a Room Actor finishes.
 type SettlementRequest struct {
@@ -86,7 +123,11 @@ func (h *HTTPSettler) Settle(ctx context.Context, req SettlementRequest) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("http_settle_status_%d", resp.StatusCode)
+		err := fmt.Errorf("http_settle_status_%d", resp.StatusCode)
+		if resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {
+			return &PermanentSettleError{Err: err}
+		}
+		return err
 	}
 	return nil
 }

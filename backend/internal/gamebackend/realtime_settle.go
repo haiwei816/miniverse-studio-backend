@@ -120,7 +120,7 @@ func (s *Service) SettleRealtimeMatch(ctx context.Context, in RealtimeMatchSettl
 		if err != nil {
 			return err
 		}
-		if in.WinnerID != "" && policy.WinnerReward > 0 && policy.RewardItem != "" {
+		if len(in.Results) >= 2 && in.WinnerID != "" && policy.WinnerReward > 0 && policy.RewardItem != "" {
 			if err := grant(ctx, tx, in.GameID, in.WinnerID, "rt:"+in.MatchID, policy.RewardItem, policy.WinnerReward); err != nil {
 				return err
 			}
