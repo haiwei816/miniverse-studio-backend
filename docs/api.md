@@ -71,19 +71,19 @@ GM token 和玩家 token 完全分离。POST /gm/login 接受 username、passwor
 
 | 接口 | 说明 |
 | --- | --- |
-| POST /v1/games/{game}/realtime/matchmake | 2–4 人匹配排队；凑齐后创建 20Hz `arena-v1` 房间并返回签名 `RoomTicket` 与 `/v1/realtime/ws` |
+| POST /v1/games/{game}/realtime/matchmake | 2–4 人匹配排队；凑齐后创建 20Hz `arena-v1` 房间并返回签名 `RoomTicket` 与 `/v1/realtime/ws`（`ws_url` 指向远程房服时优先直连） |
 | GET /v1/games/{game}/realtime/matchmake/{queue} | 轮询排队状态，匹配成功后返回当前玩家的签名 `RoomTicket` |
-| POST /v1/games/{game}/realtime/rooms | 按指定 `players`（默认单人练习）即时创建房间；实例 `Draining` 时返回 `503 realtime_instance_draining` |
+| POST /v1/games/{game}/realtime/rooms | 创建练习房间；非 `sandbox` 忽略 `players`/`seed`/`max_ticks`，单人练习结算仅记分不发放胜者道具奖励；实例 `Draining` 时返回 `503` |
 | POST /v1/games/{game}/realtime/rooms/{room}/join | 房间花名册内成员获取签名 `RoomTicket` |
-| GET /v1/realtime/ws | WebSocket 升级（通过 Query `?ticket=...&last_seq=...` 或首帧 `hello` 鉴权，带单 IP 限流与 `Origin` 同源校验）；推送 `welcome`（`fresh`/`delta_catchup`/`snapshot_fallback`）、`tick_delta`、`pong`、`match_over` |
-| GET /gm/games/{game}/realtime/overview | GM `read` 权限查看实例状态（`Running`/`Draining`/`Shutdown`）、活跃房间与实时遥测 |
-| POST /gm/games/{game}/realtime/resume | GM `write` 权限将已摘流实例恢复为 `Running` |
-| POST /internal/realtime/settle & /drain | 供独立房服 `cmd/roomserver` 回写幂等结算（含 `action_log` 送交 C++20 `RuleCore` 校验）及内网摘流（受 `X-Internal-Secret` 保护） |
+| GET /v1/realtime/ws | WebSocket 升级（生产环境强制首帧 `hello` JSON 携带 `ticket` 鉴权，Query `?ticket=...` 仅 `APP_ENV=sandbox` 可用；含单 IP 限流与 `Origin` 校验）；推送 `welcome`（`fresh`/`delta_catchup`/`snapshot_fallback`）、`tick_delta`、`pong`、`match_over` |
+| GET /gm/games/{game}/realtime/overview | GM `read` 权限查看全集群实例心跳与聚合活跃房间、实时遥测 |
+| POST /gm/games/{game}/realtime/resume | GM `write` 权限恢复实例为 `Running`；可选 `{"instance_id":"..."}` 指定远端实例或空体恢复本机及全部摘流远端实例 |
+| POST /internal/realtime/settle、/drain、/resume | 供独立房服 `cmd/roomserver` 回写幂等结算（含 `action_log` 送交 C++20 `RuleCore` 校验，不可用透传 `503`）及跨实例摘流/恢复（受 `X-Internal-Secret` 保护） |
 
 ## 保证边界
 
 活动事件、进度、自动发奖在同一事务内，不存在另一个不可靠的异步投递步骤。稳定业务键约束邮件唯一，领取锁保护服务器库存。云存档不能成为权威货币来源。重放校验只证明规则一致性；mock 渠道不证明外部用户身份；mock 生成率不代表真实 AI 能力。
 
-测试脚本既是可执行用例，也提供请求示例：tests/s1.mjs 到 tests/s12.mjs。
+全栈回归入口见 [scripts/integration.mjs](file:///d:/MVP/miniverse-studio-backend/scripts/integration.mjs) 与 `tests/*.mjs`（14 套可执行端到端套件）。
 
 邮件/背包的重试约定、期初流水、停写升级和 Godot 示例详见 [邮件与背包库存](mail-inventory.md)。

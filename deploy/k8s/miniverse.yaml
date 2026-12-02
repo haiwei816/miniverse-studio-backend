@@ -15,6 +15,7 @@ data:
   RULECORE_ADDR: "miniverse-rulecore:50051"
   REDIS_ADDR: "miniverse-redis:6379"
   KAFKA_BROKERS: "miniverse-redpanda:9092"
+  REALTIME_ALLOCATION: "remote"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -22,7 +23,8 @@ metadata:
   name: miniverse-api
   namespace: miniverse
 spec:
-  replicas: 2
+  # Keep API at 1 replica while Matchmaker.queues resides in-process; scale miniverse-roomserver below for WS rooms.
+  replicas: 1
   selector:
     matchLabels:
       app: miniverse-api
@@ -94,25 +96,94 @@ spec:
       port: 80
       targetPort: 8080
 ---
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
+apiVersion: apps/v1
+kind: Deployment
 metadata:
-  name: miniverse-api-hpa
+  name: miniverse-roomserver
   namespace: miniverse
 spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: miniverse-api
-  minReplicas: 2
-  maxReplicas: 8
-  metrics:
-    - type: Resource
-      resource:
-        name: cpu
-        target:
-          type: Utilization
-          averageUtilization: 70
+  replicas: 2
+  selector:
+    matchLabels:
+      app: miniverse-roomserver
+  template:
+    metadata:
+      labels:
+        app: miniverse-roomserver
+    spec:
+      terminationGracePeriodSeconds: 20
+      containers:
+        - name: roomserver
+          image: miniverse-api:local
+          command: ["/app/roomserver"]
+          ports:
+            - containerPort: 8090
+          envFrom:
+            - configMapRef:
+                name: miniverse-config
+          env:
+            - name: HTTP_PORT
+              value: "8090"
+            - name: API_BASE_URL
+              value: "http://miniverse-api"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: REALTIME_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: REALTIME_INTERNAL_URL
+              value: "http://$(POD_IP):8090"
+            - name: REALTIME_PUBLIC_WS_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: miniverse-config
+                  key: REALTIME_PUBLIC_WS_URL
+                  optional: true
+            - name: REALTIME_TICKET_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: miniverse-secrets
+                  key: realtime_ticket_secret
+            - name: REALTIME_INTERNAL_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: miniverse-secrets
+                  key: realtime_internal_secret
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8090
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8090
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: miniverse-roomserver
+  namespace: miniverse
+spec:
+  selector:
+    app: miniverse-roomserver
+  ports:
+    - name: http-ws
+      port: 8090
+      targetPort: 8090
 ---
 apiVersion: apps/v1
 kind: Deployment

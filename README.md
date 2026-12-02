@@ -29,15 +29,15 @@ flowchart LR
 ```
 
 1. **Game Backend（[internal/gamebackend](file:///d:/MVP/miniverse-studio-backend/backend/internal/gamebackend/service.go)）**
-   - 多租户隔离（按 `game_id + player_id`）、云存档 `revision` 乐观锁（`FOR UPDATE`）、幂等发奖与权威库存/欠债账本（`grants` + `inventory_ledger` + `inventory_debts`）。
+   - 多租户隔离（按 `game_id + player_id`）、云存档 `revision` 乐观锁（`FOR UPDATE`）、幂等发奖与权威库存/欠债账本（`grants` + `inventory_ledger` + `player_debts`）。
    - Redis 字典序精确同分 ZSET 排行榜 + 16 分片 LRU 主动失效 + 带 `Singleflight` 回源与 Lua 分布式锁 Fencing Token（`internal/lock`）。
    - Transactional Outbox + Redpanda/Kafka 异步分批任务与死信队列（DLQ）；双人不可自审的 `gm_requests` 审批流转。
 
 2. **Real-Time Runtime（[internal/realtime](file:///d:/MVP/miniverse-studio-backend/backend/internal/realtime/room.go) · [cmd/roomserver](file:///d:/MVP/miniverse-studio-backend/backend/cmd/roomserver/main.go) · [rulecore](file:///d:/MVP/miniverse-studio-backend/rulecore/arena_v1.cpp)）**
    - WebSocket 网关分离 `readPump` / `writePump`：非 sandbox 下强制通过首帧 `hello` 提交 HMAC `RoomTicket`（禁用 URL 查询参数与默认弱密钥回退），单连接令牌桶限流（40 msg/s、burst 60，累计超限丢包 >200 踢断 `input_flood`），有界发送队列（`sendCh=64`）配合单次 JSON 序列化广播（`TrySendRaw`）摘除慢消费者。
-   - **服务器权威状态同步**（非 lockstep 帧同步）：2–4 人匹配与建房由服务端权威策略（`DefaultRealtimeRewardPolicy`）决定榜单与奖励，`MaxTicks` 夹断至 `[20, 2400]`，非 sandbox 下忽略客户端 `seed` / `max_ticks`；单 Goroutine Room Actor 按 20Hz（50ms）驱动 `arena-v1` 与输入步长裁剪，每 20 tick 下发完整关键帧，中间帧仅发送变化玩家与 `orbs_added`/`orbs_removed` 增量，并在 `PlayerState` 回传 `last_input_seq`。
+   - **服务器权威状态同步**（非 lockstep 帧同步）：2–4 人匹配与建房由服务端权威策略（`DefaultRealtimeRewardPolicy`）决定榜单与奖励（单人练习房不发道具奖励，非沙盒 `/realtime/rooms` 仅限本人练习），`MaxTicks` 夹断至 `[20, 2400]`，非 sandbox 下忽略客户端 `seed` / `max_ticks`；单 Goroutine Room Actor 按 20Hz（50ms）驱动 `arena-v1` 与输入步长裁剪，每 20 tick 下发完整关键帧，中间帧仅发送变化玩家与 `orbs_added`/`orbs_removed` 增量，并在 `PlayerState` 回传 `last_input_seq`。
    - 128 帧定长环形增量缓冲 `DeltaRing` 支持断线重连携带 `last_seq` 精准 `delta_catchup` 补帧（超窗自动降级 `snapshot_fallback`）。
-   - 支持嵌入 `cmd/api` 或以独立进程 `cmd/roomserver` 部署（通过 `REALTIME_ALLOCATION=local|remote|auto`、`allocator.PickInstance` 基于 Redis 心跳最小负载调度与跨实例 `RequestInstanceDrain` HTTP 转发摘流）；`SettlementDispatcher` 将结算移出房间 Actor 异步落库，失败进入 Redis `LMOVE`（`pending`/`processing`/`dead`）队列重试（至少一次投递，`match_id` 幂等去重）。
+   - 支持嵌入 `cmd/api` 或以独立进程 `cmd/roomserver` 部署（通过 `REALTIME_ALLOCATION=local|remote|auto`、`allocator.PickInstance` 基于 Redis 心跳最小负载调度与跨实例 `RequestInstanceDrain` / `RequestInstanceResume` HTTP 转发摘流恢复）；`SettlementDispatcher` 将结算移出房间 Actor 异步落库，瞬态失败进入 Redis `LMOVE`（`pending`/`processing`/`dead`）队列重试，永久性 4xx 校验拒绝直接进入 `dead` 死信队列。
    - **Go↔C++20 结算复核边界**：客户端超速与冷却越界由 Go 房服权威裁剪并记入 `SuspiciousInputs`；赛后 C++20 `RuleCore` 对服务端记录的权威 `ActionLog` 重算并强绑定 `Results` 分数、胜者与 `StateHashUint64`（防 Go/C++ 实现分歧、结算报文篡改或房服失陷），校验不通过仅落库审计且零发奖，非 sandbox 下 RuleCore 不可达返回 `503` 触发重试。
 
 3. **AI GameOps（[internal/aiops](file:///d:/MVP/miniverse-studio-backend/backend/internal/aiops/service.go) · [internal/aigateway](file:///d:/MVP/miniverse-studio-backend/backend/internal/aigateway/policy.go) · [internal/opsagent](file:///d:/MVP/miniverse-studio-backend/backend/internal/opsagent/agent.go)）**

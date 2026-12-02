@@ -105,7 +105,7 @@ flowchart TB
 
 ### 8. 为什么 AI GameOps 必须配“四钩子网关 + 前置门禁 + Dry-Run/Canary/Undo + 欠债账本”？
 - **为什么不能靠 Prompt 管大模型**：Prompt 注入可绕过口头约束，因此必须在工具系统外加一层**确定性代码闸门**（[aigateway](file:///d:/MVP/miniverse-studio-backend/backend/internal/aigateway/policy.go)）：输入脱敏掩码 PII 与识别注入 → 调用前检查 JSON Schema、OPA 单笔限额（`10000`）、高危动作必选 `cohort_id` + `dry_run_summary` + `canary_size` 及循环熔断 → 输出裁剪保持合法 JSON → 幻觉工单号检测降级。
-- **为什么全链路用“欠债表 (`inventory_debts`) + 灰度 + 快照 Undo”治线上误投放**：线上道具已被玩家消耗掉时，“简单跳过”会让黑产白嫖、“硬扣成负数”会炸游戏业务逻辑——改用**实际库存先归零、差额记入欠债表在后续获赠时自动抵扣**，并在写之前强制经过 `analyze_anomaly_cohort` → `dry_run_remediation` → `Canary` 首批试跑 → 异常时可基于操作前后快照触发 `remediation_undo` 一键回滚。
+- **为什么全链路用“欠债表 (`player_debts`) + 灰度 + 快照 Undo”治线上误投放**：线上道具已被玩家消耗掉时，“简单跳过”会让黑产白嫖、“硬扣成负数”会炸游戏业务逻辑——改用**实际库存先归零、差额记入欠债表在后续获赠时自动抵扣**，并在写之前强制经过 `analyze_anomaly_cohort` → `dry_run_remediation` → `Canary` 首批试跑 → 异常时可基于操作前后快照触发 `remediation_undo` 一键回滚。
 
 ---
 
@@ -162,7 +162,7 @@ sequenceDiagram
   Agent->>DB: 创建 gm_requests (kind="remediation_batch", state="pending")
   REV->>DB: POST /requests/{id}/approve (不可自审校验)
   DB->>MQ: 同事务写入 outbox_events -> Relay 投递 Kafka
-  MQ->>DB: Canary 先行执行 -> 逐玩家快照留痕 (clawback / inventory_debts / save_rollback)
+  MQ->>DB: Canary 先行执行 -> 逐玩家快照留痕 (clawback / player_debts / save_rollback)
   Note over OP,DB: 若发现误判，可由 approval 触发 remediation_undo 逆向还原快照
 ```
 

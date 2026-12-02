@@ -19,9 +19,13 @@ MiniVerse Studio Backend 内置符合 **MCP JSON-RPC 2.0**（`protocolVersion: "
   AI Ops Agent (POST /gm/games/{game}/ops-agent/diagnose) / 外部 MCP 客户端
       │
       ├──► MCP Server (POST /gm/mcp 或 stdio cmd/mcp 桥接)
-      │       ├─ 只读诊断工具 x6（inspect_service_health, diagnose_player, query_ops_logs,
-      │       │                 trace_request, explain_reward_issue, query_audit_trail）
-      │       ├─ 受控提案工具 x2（propose_reward_compensation, propose_activity_stop）
+      │       ├─ 只读诊断与模拟工具 x12（inspect_service_health, inspect_realtime_rooms,
+      │       │     diagnose_player, inspect_player_summary, search_runbook, query_ops_logs,
+      │       │     trace_request, explain_reward_issue, query_audit_trail,
+      │       │     inspect_mq_and_jobs, analyze_anomaly_cohort, dry_run_remediation）
+      │       ├─ 受控提案工具 x5（propose_reward_compensation, propose_activity_stop,
+      │       │                   propose_player_freeze, propose_instance_drain,
+      │       │                   propose_remediation_batch）
       │       └─ 只读资源 x3（miniverse://health/snapshot, miniverse://ops/runbook, miniverse://ops/games）
       │
       └──► 诊断轨迹持久化 (ops_agent_runs + ops_agent_steps, 迁移 021) + audits (ops_agent_diagnose)
@@ -159,4 +163,4 @@ MiniVerse 同时支持 **Streamable/HTTP POST** 与 **标准 MCP Stdio 二进制
    - 实时展示 API P50/P95、近 5 分钟 QPS 与错误率、DB 连接池活跃/等待、死锁重试、限流、RuleCore TCP 探活与异常次数。
    - 支持按 `player_id` / `request_id` / `error_code` / `category` 过滤 `ops_events`，并可点击每条异常日志上的 **“AI 排障”** 直接携带上下文跳转到 AI 运维助手。
 3. **Prometheus 指标与监控栈**：`GET /gm/system/metrics` 支持独立采集凭据 `METRICS_BEARER_TOKEN` 或 GM 会话鉴权，输出标准 `text/plain; version=0.0.4` 指标，包含 `miniverse_http_requests_total`、`miniverse_http_errors_total`、`miniverse_http_5m_error_rate`、`miniverse_http_latency_p50_ms`、`miniverse_http_latency_p95_ms`、`miniverse_http_latency_p99_ms`、`miniverse_db_connections_open`、`miniverse_db_connections_in_use`、`miniverse_deadlock_retries_total`、`miniverse_rate_limited_total`、`miniverse_rulecore_calls_total`、`miniverse_rulecore_errors_total`、`miniverse_schema_version`。可通过 `--profile observability` 启动 Prometheus 与 Grafana 开箱即用看板。
-4. **Ops Agent 安全与受控提案**：通过 `OPS_AGENT_SECRET_KEY` 使用 AES-256-GCM 加密落盘外部模型 API Key（未配置密钥时仅驻留内存），配合 DNS 解析后 IP 校验（`ErrSSRFBlocked`）拦截内网/元数据 SSRF；MCP 写工具（`propose_reward_grant`、`propose_activity_stop`、`propose_player_freeze`）均强制创建 `pending` 审批单等待人类 `reviewer` 审核生效。
+4. **Ops Agent 安全与受控提案**：通过 `OPS_AGENT_SECRET_KEY` 使用 AES-256-GCM 加密落盘外部模型 API Key（未配置密钥时仅驻留内存），配合 DNS 解析后 IP 校验（`ErrSSRFBlocked`）拦截内网/元数据 SSRF；全部 5 个 MCP 写工具（`propose_reward_compensation`、`propose_activity_stop`、`propose_player_freeze`、`propose_instance_drain`、`propose_remediation_batch`）均强制创建 `pending` 审批单等待人类 `reviewer` 审核生效。

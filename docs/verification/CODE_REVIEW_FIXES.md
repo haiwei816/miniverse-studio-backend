@@ -67,3 +67,14 @@
 | **WP7** | **AI Eval 存在重复凑数与提示词暗号** → 原 84 条存在模板重复、`[eval:...]` 暗号泄漏及不准确 Token 口径 → 迁移至独立 `testdata/golden.jsonl`（64 条去重、无暗号、12 条无敏感词语义改写），改由带外 `mock_scenario` 路由并区分 `prompt_tokens_estimated` 与 live `usage` | `cd backend && go run ./cmd/eval -mode ci-mock -out ../docs/verification/gateway-regression-eval.json` |
 | **WP8** | **压测持续时间过短与缺少热点冲突/爬坡验证** → 原短跑未排除预热且仅单档 WS 规模 → 改为 10s warmup + 60s 稳态压测，新增 16 并发同 8 人热键 409 冲突重试压测，拆分 `tick_frames`/`pong_frames` 并完成 20→100→250 房千人爬坡 | `cd backend && go run ./cmd/bench -url http://127.0.0.1:18080 -duration 60s -warmup 10s -rt-rooms 20,100,250` |
 | **WP9** | **实时包耦合具体结构体与陈旧产物清理** → `realtime` 依赖 `*gamebackend.Service` 且留存桌面胶水与过时文档 → 定义 `realtime.BackendPort` 解耦；移除 `desktop.js` 与陈旧验证文件，`.gitignore` 纳入 `/work/` | `cd backend && go test -count=1 ./...` & 前端 `npm test && npm run build` |
+
+---
+
+## 本轮自检复核修复（Post-WP10 硬边界、远程闭环与文档对齐）
+
+1. **内部结算错误码还原与永久/瞬态区分**（`routes.go` / `settlement.go` / `dispatcher.go`）：`handleInternalSettle` 使用 `errors.As(err, &prob)` 保留 `503 rulecore_unavailable_settlement_deferred` 与 DB `500` 状态；`HTTPSettler` 与 `SettlementDispatcher` 对不可恢复 `4xx`（排除 `408`/`429`）返回 `PermanentSettleError` 并直入 `mv:rt:settle:dead`。
+2. **WS 首帧体积限制与独立房服升级限流**（`routes.go`）：`readHelloFrame` 前置 `ws.SetReadLimit(maxMessageSize)`；独立 `cmd/roomserver`（`GameBackend == nil`）启用内置 `wsIPLimiter` 防止绕过前置网关的握手洪水。
+3. **跨实例房间聚合与远程恢复**（`routes.go` / `registry.go`）：新增 `POST /internal/realtime/resume` 与 `RequestInstanceResume`，`overviewSnapshot` 合并远端活跃房服房间明细，修齐与“远程摘流”对应的运维闭环。
+4. **`settleBoardTx` Fencing Token 前置与 GM 审批加锁**（`boards.go` / `operations.go` / `boards_lock_test.go`）：先核对 `fence <= curFence` 再判 `settled` 并修正测试 Mock 状态持久化；`POST /gm/games/{game}/requests/{id}/approve` 批准 `season_settle` 时接入 `mv:lock:settle:*` 分布式锁与 `FencingToken`。
+5. **单人练习房奖励与冷启动重连保护**（`realtime_settle.go` / `matchmaker.go` / `game.js`）：`len(Results) < 2` 单人练习房仅记分不发道具奖励，非沙盒 `/realtime/rooms` 忽略客户端花名册；`game.js` 冷启动未持本地状态基线或无关键帧时回退 `last_seq=0` 拉全量快照。
+6. **文档与 K8s 拓扑对齐**（`README.md` / `architecture.md` / `api.md` / `mcp-ops-agent.md` / `.env.example` / `deploy/k8s/miniverse.yaml`）：统一真实欠债表名 `player_debts`、MCP `12+5` 工具数与 `propose_reward_compensation` 命名；K8s 清单切为单副本 API + 2 副本独立 `miniverse-roomserver`（`REALTIME_ALLOCATION=remote`）。
