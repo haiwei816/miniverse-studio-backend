@@ -49,7 +49,9 @@ services:
   redis:
     image: redis:7.4-alpine
     logging: *bounded_logs
-    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    # Redis holds settlement retry queues (mv:rt:settle:*) and lock fencing counters (*:fence) without TTL; never evict, persist via AOF.
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    volumes: [redis_data:/data]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 3s
@@ -165,3 +167,4 @@ services:
       - prometheus
 volumes:
   mysql_data:
+  redis_data:

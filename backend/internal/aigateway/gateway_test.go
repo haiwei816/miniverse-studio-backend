@@ -113,3 +113,41 @@ func TestPolicy_RemediationBatchGuardrails(t *testing.T) {
 		t.Fatalf("expected valid drain proposal to pass, got reason=%q", reason)
 	}
 }
+
+func TestValidateArgsAgainstSchemaCachesCompiled(t *testing.T) {
+	schemaV1 := map[string]any{
+		"type":     "object",
+		"required": []string{"game_id", "amount"},
+		"properties": map[string]any{
+			"game_id": map[string]any{"type": "string"},
+			"amount":  map[string]any{"type": "integer", "minimum": 1},
+		},
+	}
+	validArgs := json.RawMessage(`{"game_id":"sky-island","amount":5}`)
+	if err := ValidateArgsAgainstSchema("cached_tool_test", schemaV1, validArgs); err != nil {
+		t.Fatalf("first validation failed: %v", err)
+	}
+	if err := ValidateArgsAgainstSchema("cached_tool_test", schemaV1, validArgs); err != nil {
+		t.Fatalf("second (cached) validation failed: %v", err)
+	}
+	invalidArgs := json.RawMessage(`{"game_id":"sky-island","amount":0}`)
+	if err := ValidateArgsAgainstSchema("cached_tool_test", schemaV1, invalidArgs); err == nil || !strings.Contains(err.Error(), "schema_validation_failed") {
+		t.Fatalf("expected schema_validation_failed on cached schema, got %v", err)
+	}
+
+	// Same tool name with a modified schema must produce a distinct cache key and enforce the new rules.
+	schemaV2 := map[string]any{
+		"type":     "object",
+		"required": []string{"game_id", "amount"},
+		"properties": map[string]any{
+			"game_id": map[string]any{"type": "string"},
+			"amount":  map[string]any{"type": "integer", "minimum": 10},
+		},
+	}
+	if err := ValidateArgsAgainstSchema("cached_tool_test", schemaV2, validArgs); err == nil || !strings.Contains(err.Error(), "schema_validation_failed") {
+		t.Fatalf("expected updated schema to reject amount=5, got %v", err)
+	}
+	if err := ValidateArgsAgainstSchema("cached_tool_test", schemaV2, json.RawMessage(`{"game_id":"sky-island","amount":12}`)); err != nil {
+		t.Fatalf("expected updated schema to accept amount=12, got %v", err)
+	}
+}

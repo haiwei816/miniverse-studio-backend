@@ -17,6 +17,8 @@ const (
 	HighRiskRemediationPlayerThreshold = 500
 )
 
+var schemaCache sync.Map // key string -> *jsonschema.Schema
+
 // ValidateArgsAgainstSchema compiles and validates raw JSON tool arguments against a JSON Schema map.
 func ValidateArgsAgainstSchema(toolName string, schema map[string]any, rawArgs []byte) error {
 	if len(schema) == 0 {
@@ -26,14 +28,25 @@ func ValidateArgsAgainstSchema(toolName string, schema map[string]any, rawArgs [
 	if err != nil {
 		return fmt.Errorf("invalid tool schema: %w", err)
 	}
-	c := jsonschema.NewCompiler()
-	resName := toolName + ".schema.json"
-	if err := c.AddResource(resName, bytes.NewReader(schemaBytes)); err != nil {
-		return fmt.Errorf("compile schema resource: %w", err)
-	}
-	compiled, err := c.Compile(resName)
-	if err != nil {
-		return fmt.Errorf("compile tool schema: %w", err)
+	sum := sha256.Sum256(schemaBytes)
+	cacheKey := toolName + ":" + hex.EncodeToString(sum[:])
+
+	var compiled *jsonschema.Schema
+	if cached, ok := schemaCache.Load(cacheKey); ok {
+		compiled = cached.(*jsonschema.Schema)
+	} else {
+		c := jsonschema.NewCompiler()
+		resName := toolName + ".schema.json"
+		if err := c.AddResource(resName, bytes.NewReader(schemaBytes)); err != nil {
+			return fmt.Errorf("compile schema resource: %w", err)
+		}
+		compiled, err = c.Compile(resName)
+		if err != nil {
+			return fmt.Errorf("compile tool schema: %w", err)
+		}
+		if existing, loaded := schemaCache.LoadOrStore(cacheKey, compiled); loaded {
+			compiled = existing.(*jsonschema.Schema)
+		}
 	}
 	var val any
 	dec := json.NewDecoder(bytes.NewReader(rawArgs))

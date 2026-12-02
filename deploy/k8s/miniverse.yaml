@@ -13,6 +13,7 @@ data:
   HTTP_PORT: "8080"
   APP_ENV: "production"
   RULECORE_ADDR: "miniverse-rulecore:50051"
+  # Redis must run with AOF persistence and maxmemory-policy=noeviction (settlement queues + fencing counters).
   REDIS_ADDR: "miniverse-redis:6379"
   KAFKA_BROKERS: "miniverse-redpanda:9092"
   REALTIME_ALLOCATION: "remote"
@@ -34,9 +35,19 @@ spec:
         app: miniverse-api
     spec:
       terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: api
           image: miniverse-api:local
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           ports:
             - containerPort: 8080
           envFrom:
@@ -112,9 +123,19 @@ spec:
         app: miniverse-roomserver
     spec:
       terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: roomserver
           image: miniverse-api:local
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           command: ["/app/roomserver"]
           ports:
             - containerPort: 8090
@@ -200,11 +221,31 @@ spec:
       labels:
         app: miniverse-rulecore
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: rulecore
           image: miniverse-rulecore:local
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           ports:
             - containerPort: 50051
+          readinessProbe:
+            tcpSocket:
+              port: 50051
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 50051
+            initialDelaySeconds: 10
+            periodSeconds: 10
           resources:
             requests:
               cpu: "100m"

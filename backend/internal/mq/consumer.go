@@ -101,49 +101,53 @@ func (c *KafkaConsumerGroup) run(ctx context.Context) {
 			}
 			continue
 		}
-		eventID := string(m.Key)
-		for _, h := range m.Headers {
-			if h.Key == "event_id" && len(h.Value) > 0 {
-				eventID = string(h.Value)
-				break
-			}
-		}
-		msg := Message{
-			EventID: eventID,
-			Topic:   c.topic,
-			Key:     string(m.Key),
-			Payload: m.Value,
-		}
-		var procErr error
-		for attempt := 0; attempt < 3; attempt++ {
-			_, procErr = ProcessIdempotent(ctx, c.db, c.group, eventID, c.topic, func() error {
-				return c.handler(ctx, msg)
-			})
-			if procErr == nil {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(time.Duration(100*(1<<attempt)) * time.Millisecond):
-			}
-		}
-		if procErr != nil && c.dlq != nil {
-			dlqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			_ = c.dlq.Publish(dlqCtx, Message{
-				EventID: eventID,
-				Topic:   c.topic + ".dlq",
-				Key:     string(m.Key),
-				Payload: m.Value,
-			})
-			cancel()
-			if c.stats != nil {
-				c.stats.RecordOutboxDLQ()
-			}
-			slog.Error("kafka_consumer_routed_to_dlq", "topic", c.topic, "event_id", eventID, "error", procErr)
-		}
+		c.processKafkaMessage(ctx, m)
 		if err := c.reader.CommitMessages(ctx, m); err != nil && ctx.Err() == nil {
 			slog.Warn("kafka_commit_failed", "topic", c.topic, "error", err)
 		}
+	}
+}
+
+func (c *KafkaConsumerGroup) processKafkaMessage(ctx context.Context, m kafka.Message) {
+	eventID := string(m.Key)
+	for _, h := range m.Headers {
+		if h.Key == "event_id" && len(h.Value) > 0 {
+			eventID = string(h.Value)
+			break
+		}
+	}
+	msg := Message{
+		EventID: eventID,
+		Topic:   c.topic,
+		Key:     string(m.Key),
+		Payload: m.Value,
+	}
+	var procErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		_, procErr = ProcessIdempotent(ctx, c.db, c.group, eventID, c.topic, func() error {
+			return c.handler(ctx, msg)
+		})
+		if procErr == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Duration(100*(1<<attempt)) * time.Millisecond):
+		}
+	}
+	if procErr != nil && c.dlq != nil {
+		dlqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_ = c.dlq.Publish(dlqCtx, Message{
+			EventID: eventID,
+			Topic:   c.topic + ".dlq",
+			Key:     string(m.Key),
+			Payload: m.Value,
+		})
+		cancel()
+		if c.stats != nil {
+			c.stats.RecordOutboxDLQ()
+		}
+		slog.Error("kafka_consumer_routed_to_dlq", "topic", c.topic, "event_id", eventID, "error", procErr)
 	}
 }
