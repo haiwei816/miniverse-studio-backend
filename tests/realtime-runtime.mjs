@@ -173,6 +173,31 @@ try {
   });
   assert.equal(dup.duplicate, true);
 
+  // Tampered settlement results against valid action_log must be rejected with zero grants.
+  const tamperedMatchID = 'mt_tamper_' + Date.now();
+  const actionLog = [1];
+  for (let t = 0; t < 20; t++) actionLog.push(0);
+  const tamperedRes = await internalPost('/internal/realtime/settle', {
+    match_id: tamperedMatchID,
+    game_id: 'sky-island',
+    room_id: roomID,
+    instance_id: 'rt-api-1',
+    seed: 202612,
+    tick_count: 20,
+    winner_id: players[0].player_id,
+    state_hash: '0000000000000000',
+    state_hash_uint64: 1,
+    action_log: actionLog,
+    results: [{ player_id: players[0].player_id, score: 99999, rank: 1 }],
+  });
+  assert.equal(tamperedRes.duplicate, false);
+  const tamperCheck = execFileSync('docker', [
+    'compose', '-f', 'deploy/compose.yaml', 'exec', '-T', 'mysql', 'sh', '-c',
+    `MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot miniverse -N -e "SELECT rulecore_verified, (SELECT COUNT(*) FROM grants WHERE business_key='rt:${tamperedMatchID}') FROM realtime_matches WHERE match_id='${tamperedMatchID}'"`,
+  ], { encoding: 'utf8' }).trim().split(/\s+/);
+  assert.equal(Number(tamperCheck[0]), 0, 'tampered settlement must record rulecore_verified=0');
+  assert.equal(Number(tamperCheck[1]), 0, 'tampered settlement must grant 0 rewards');
+
   // Verify arena live leaderboard updated.
   const lb = await api('/v1/games/sky-island/boards/arena/live', 'GET', undefined, players[0].access_token);
   assert.ok(Array.isArray(lb.top) && lb.top.length >= 1, 'arena leaderboard should contain settled players');
