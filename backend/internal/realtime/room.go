@@ -2,7 +2,6 @@ package realtime
 
 import (
 	"context"
-	"log/slog"
 	"miniverse/backend/internal/telemetry"
 	"sort"
 	"sync"
@@ -12,7 +11,6 @@ import (
 
 const (
 	DefaultTickInterval = 50 * time.Millisecond // 20Hz authoritative tick
-	DisconnectGrace     = 30 * time.Second
 )
 
 type RoomConfig struct {
@@ -28,7 +26,7 @@ type RoomConfig struct {
 	MaxTicks     int
 	TickInterval time.Duration
 	Players      []string
-	Settler      Settler
+	Dispatcher   *SettlementDispatcher
 	Telemetry    *telemetry.Recorder
 	OnClosed     func(roomID string)
 }
@@ -59,7 +57,6 @@ type Room struct {
 	arena    *ArenaState
 	ring     *DeltaRing
 	clients  map[string]*ClientConn
-	offline  map[string]int64
 	tickDur  time.Duration
 	attachCh chan attachReq
 	detachCh chan *ClientConn
@@ -82,7 +79,6 @@ func NewRoom(cfg RoomConfig) *Room {
 		arena:    NewArenaState(cfg.Seed, cfg.Players, cfg.MaxTicks),
 		ring:     NewDeltaRing(128),
 		clients:  make(map[string]*ClientConn, len(cfg.Players)),
-		offline:  make(map[string]int64),
 		tickDur:  tickDur,
 		attachCh: make(chan attachReq, 8),
 		detachCh: make(chan *ClientConn, 16),
@@ -197,7 +193,6 @@ func (r *Room) handleAttach(c *ClientConn, lastSeq uint64) error {
 	if old, ok := r.clients[c.PlayerID]; ok && old != nil && old != c {
 		old.Close("replaced_by_reconnect")
 	}
-	delete(r.offline, c.PlayerID)
 	r.clients[c.PlayerID] = c
 	r.arena.SetConnected(c.PlayerID, true)
 
@@ -243,7 +238,6 @@ func (r *Room) handleDetach(c *ClientConn) {
 	if cur, ok := r.clients[c.PlayerID]; ok && cur == c {
 		delete(r.clients, c.PlayerID)
 		r.arena.SetConnected(c.PlayerID, false)
-		r.offline[c.PlayerID] = time.Now().Add(DisconnectGrace).Unix()
 	}
 }
 
@@ -291,8 +285,8 @@ func (r *Room) finishAndSettle() {
 	for _, c := range r.clients {
 		c.TrySend(finalFrame)
 	}
-	if r.cfg.Settler != nil {
-		req := SettlementRequest{
+	if r.cfg.Dispatcher != nil {
+		r.cfg.Dispatcher.Submit(SettlementRequest{
 			MatchID:          r.cfg.MatchID,
 			GameID:           r.cfg.GameID,
 			RoomID:           r.cfg.RoomID,
@@ -309,40 +303,7 @@ func (r *Room) finishAndSettle() {
 			SuspiciousInputs: r.arena.SuspiciousInputs,
 			ActionLog:        r.arena.ActionLog(),
 			Ranked:           ranked,
-		}
-		var err error
-		for attempt := 0; attempt < 2; attempt++ {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			err = r.cfg.Settler.Settle(ctx, req)
-			cancel()
-			if err == nil {
-				break
-			}
-			time.Sleep(150 * time.Millisecond)
-		}
-		if err != nil {
-			slog.Error("realtime match settlement failed",
-				"match_id", r.cfg.MatchID,
-				"room_id", r.cfg.RoomID,
-				"game_id", r.cfg.GameID,
-				"err", err,
-			)
-			if r.cfg.Telemetry != nil {
-				r.cfg.Telemetry.RecordEvent(telemetry.Event{
-					GameID:     r.cfg.GameID,
-					Category:   "realtime_settle",
-					Method:     "INTERNAL",
-					Path:       "/internal/realtime/settle",
-					StatusCode: 500,
-					ErrorCode:  "realtime_settle_failed",
-					Detail: map[string]any{
-						"match_id": r.cfg.MatchID,
-						"room_id":  r.cfg.RoomID,
-						"error":    err.Error(),
-					},
-				})
-			}
-		}
+		})
 	}
 }
 

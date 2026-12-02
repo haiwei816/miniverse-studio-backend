@@ -36,6 +36,7 @@ type ServiceConfig struct {
 type Service struct {
 	cfg        ServiceConfig
 	registry   *Registry
+	dispatcher *SettlementDispatcher
 	matchmaker *Matchmaker
 	upgrader   websocket.Upgrader
 }
@@ -58,9 +59,14 @@ func New(cfg ServiceConfig) *Service {
 	}
 
 	reg := NewRegistry(cfg.InstanceID, cfg.Redis, cfg.Telemetry)
+	disp := NewSettlementDispatcher(DispatcherConfig{
+		Settler:   cfg.Settler,
+		Redis:     cfg.Redis,
+		Telemetry: cfg.Telemetry,
+	})
 	mm := NewMatchmaker(MatchmakerConfig{
 		Registry:     reg,
-		Settler:      cfg.Settler,
+		Dispatcher:   disp,
 		Telemetry:    cfg.Telemetry,
 		TicketSecret: cfg.TicketSecret,
 		Redis:        cfg.Redis,
@@ -70,6 +76,7 @@ func New(cfg ServiceConfig) *Service {
 	return &Service{
 		cfg:        cfg,
 		registry:   reg,
+		dispatcher: disp,
 		matchmaker: mm,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
@@ -105,10 +112,21 @@ func checkWSOrigin(r *http.Request, sandbox bool) bool {
 
 func (s *Service) Registry() *Registry { return s.registry }
 
-func (s *Service) Close() { s.registry.Close() }
+func (s *Service) Dispatcher() *SettlementDispatcher { return s.dispatcher }
+
+func (s *Service) Close() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = s.dispatcher.Flush(ctx)
+	cancel()
+	s.registry.Close()
+	s.dispatcher.Close()
+}
 
 func (s *Service) BeginDrain(ctx context.Context) error {
-	return s.registry.BeginDrain(ctx)
+	if err := s.registry.BeginDrain(ctx); err != nil {
+		return err
+	}
+	return s.dispatcher.Flush(ctx)
 }
 
 // InspectRealtime satisfies aiops.RealtimePort.

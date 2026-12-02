@@ -13,22 +13,23 @@ import (
 
 // SettlementRequest holds the deterministic summary produced when a Room Actor finishes.
 type SettlementRequest struct {
-	MatchID          string
-	GameID           string
-	RoomID           string
-	InstanceID       string
-	BoardID          string
-	Season           string
-	RewardItem       string
-	WinnerReward     int64
-	Seed             uint32
-	TickCount        int
-	WinnerID         string
-	StateHash        string
-	StateHashUint64  uint64
-	SuspiciousInputs int
-	ActionLog        []uint32
-	Ranked           []RankedPlayer
+	MatchID          string         `json:"match_id"`
+	GameID           string         `json:"game_id"`
+	RoomID           string         `json:"room_id"`
+	InstanceID       string         `json:"instance_id"`
+	BoardID          string         `json:"board_id,omitempty"`
+	Season           string         `json:"season,omitempty"`
+	RewardItem       string         `json:"reward_item,omitempty"`
+	WinnerReward     int64          `json:"winner_reward,omitempty"`
+	Seed             uint32         `json:"seed"`
+	TickCount        int            `json:"tick_count"`
+	WinnerID         string         `json:"winner_id"`
+	StateHash        string         `json:"state_hash"`
+	StateHashUint64  uint64         `json:"state_hash_uint64,omitempty"`
+	SuspiciousInputs int            `json:"suspicious_inputs,omitempty"`
+	ActionLog        []uint32       `json:"action_log,omitempty"`
+	Ranked           []RankedPlayer `json:"ranked,omitempty"`
+	Attempts         int            `json:"attempts,omitempty"`
 }
 
 // Settler persists completed real-time matches idempotently to Game Backend.

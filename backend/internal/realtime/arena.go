@@ -222,9 +222,9 @@ func (a *ArenaState) StateHashHex() string {
 }
 
 type RankedPlayer struct {
-	PlayerID string
-	Score    int64
-	Rank     int
+	PlayerID string `json:"player_id"`
+	Score    int64  `json:"score"`
+	Rank     int    `json:"rank"`
 }
 
 func (a *ArenaState) Results() (winnerID string, ranked []RankedPlayer) {

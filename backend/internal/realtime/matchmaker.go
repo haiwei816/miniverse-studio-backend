@@ -15,7 +15,7 @@ import (
 
 type MatchmakerConfig struct {
 	Registry     *Registry
-	Settler      Settler
+	Dispatcher   *SettlementDispatcher
 	Telemetry    *telemetry.Recorder
 	TicketSecret []byte
 	Redis        *redis.Client
@@ -287,7 +287,7 @@ func (m *Matchmaker) launchRoom(ctx context.Context, queueID string, req MatchRe
 		MaxTicks:     maxTicks,
 		TickInterval: m.cfg.TickInterval,
 		Players:      players,
-		Settler:      m.cfg.Settler,
+		Dispatcher:   m.cfg.Dispatcher,
 		Telemetry:    m.cfg.Telemetry,
 		OnClosed: func(id string) {
 			m.cfg.Registry.UnregisterRoom(id)

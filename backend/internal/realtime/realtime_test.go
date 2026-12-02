@@ -173,6 +173,8 @@ func TestWSDeltaCatchupAndSnapshotFallback(t *testing.T) {
 func TestSlowConsumerDroppedWithoutBlockingHealthyClient(t *testing.T) {
 	tel := telemetry.New()
 	settler := newFakeSettler()
+	disp := NewSettlementDispatcher(DispatcherConfig{Settler: settler, Telemetry: tel, InMemBaseBackoff: 5 * time.Millisecond})
+	defer disp.Close()
 	var closed atomic.Int32
 	rm := NewRoom(RoomConfig{
 		RoomID:       "rm_slow",
@@ -183,7 +185,7 @@ func TestSlowConsumerDroppedWithoutBlockingHealthyClient(t *testing.T) {
 		MaxTicks:     90, // > sendQueueCap (64) so unread client overflows
 		TickInterval: 2 * time.Millisecond,
 		Players:      []string{"fast", "slow"},
-		Settler:      settler,
+		Dispatcher:   disp,
 		Telemetry:    tel,
 		OnClosed:     func(string) { closed.Store(1) },
 	})
@@ -391,6 +393,12 @@ func TestWSOriginValidationAndSettleFailureTelemetry(t *testing.T) {
 	}
 
 	tel := telemetry.New()
+	disp := NewSettlementDispatcher(DispatcherConfig{
+		Settler:          failingSettler{},
+		Telemetry:        tel,
+		InMemBaseBackoff: 5 * time.Millisecond,
+	})
+	defer disp.Close()
 	rm := NewRoom(RoomConfig{
 		RoomID:       "rm_fail_settle",
 		MatchID:      "mt_fail_settle",
@@ -400,10 +408,11 @@ func TestWSOriginValidationAndSettleFailureTelemetry(t *testing.T) {
 		MaxTicks:     3,
 		TickInterval: 5 * time.Millisecond,
 		Players:      []string{"p1"},
-		Settler:      failingSettler{},
+		Dispatcher:   disp,
 		Telemetry:    tel,
 	})
 	rm.Wait()
+	_ = disp.Flush(context.Background())
 
 	events := tel.RecentEvents("sky-island", "", "", "realtime_settle_failed", 10)
 	if len(events) == 0 || events[0].ErrorCode != "realtime_settle_failed" {

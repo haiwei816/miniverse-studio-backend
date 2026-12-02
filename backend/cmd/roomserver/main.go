@@ -93,6 +93,9 @@ func main() {
 		if drainErr := rtSvc.BeginDrain(drainCtx); drainErr != nil {
 			logger.Warn("roomserver drain timeout", "err", drainErr)
 		}
+		if flushErr := rtSvc.Dispatcher().Flush(drainCtx); flushErr != nil {
+			logger.Warn("roomserver dispatcher flush timeout", "err", flushErr)
+		}
 		cancel()
 		rtSvc.Close()
 
