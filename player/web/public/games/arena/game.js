@@ -180,6 +180,7 @@
       }
       ticketInfo = res;
       lastSeq = 0;
+      renderPos.clear();
       el.room.textContent = `${res.room_id} / ${res.match_id}`;
       log(`分配房间 ${res.room_id} (${res.players.length} 人, max_ticks=${res.max_ticks})`);
       connectWS(false);

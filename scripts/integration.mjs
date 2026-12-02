@@ -32,10 +32,25 @@ for (const [, base, path] of targets) {
   }
   assert.ok(ready, `Sandbox endpoint not ready: ${base}${path}`);
 }
+const suiteStart = Date.now();
 for (const suite of [
   'e2e', 'mail-inventory', 'mail-inventory-upgrade', 'player-platform',
   'companion', 'witch-cauldron', 'ops-agent-mcp', 'domain-loops', 'remediation-workbench', 'realtime-runtime', 'migrations', 'production-boundary', 'flagship-2027', 'recovery',
 ]) {
+  if (suite === 'remediation-workbench') {
+    // Suites 1-8 exercise ~600 calls from a single loopback host IP within <60s.
+    // Wait out the remaining 60s in-memory bucket TTL and clear Redis mv:rl:api:* keys
+    // without restarting `api` (which would trigger a Redpanda/Kafka consumer group rebalance).
+    const remainMs = 62000 - (Date.now() - suiteStart);
+    if (remainMs > 0) {
+      console.log(`Waiting ${Math.ceil(remainMs / 1000)}s for sandbox per-IP rate-limit window rollover...`);
+      await new Promise(resolve => setTimeout(resolve, remainMs));
+    }
+    execFileSync('docker', [
+      'compose', '-f', 'deploy/compose.yaml', 'exec', '-T', 'redis', 'sh', '-c',
+      'for k in $(redis-cli --scan --pattern "mv:rl:api:*"); do redis-cli DEL "$k" >/dev/null; done',
+    ], {stdio: 'inherit', timeout: 15000});
+  }
   console.log(`Running ${suite}`);
   execFileSync(process.execPath, [`tests/${suite}.mjs`], {stdio: 'inherit', timeout: 300000});
 }

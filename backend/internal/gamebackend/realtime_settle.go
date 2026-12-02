@@ -26,6 +26,8 @@ type RealtimeMatchSettlement struct {
 	TickCount        int                    `json:"tick_count"`
 	WinnerID         string                 `json:"winner_id"`
 	StateHash        string                 `json:"state_hash"`
+	StateHashUint64  uint64                 `json:"state_hash_uint64,omitempty"`
+	ActionLog        []uint32               `json:"action_log,omitempty"`
 	Suspicious       bool                   `json:"suspicious"`
 	RuleCoreVerified *bool                  `json:"rulecore_verified,omitempty"`
 	RewardItem       string                 `json:"reward_item,omitempty"`
@@ -41,6 +43,13 @@ func (s *Service) SettleRealtimeMatch(ctx context.Context, in RealtimeMatchSettl
 	}
 	if strings.TrimSpace(in.MatchID) == "" || strings.TrimSpace(in.GameID) == "" {
 		return false, bad(400, "invalid_match_settlement")
+	}
+	if in.RuleCoreVerified == nil && len(in.ActionLog) > 0 && strings.TrimSpace(s.RuleCoreAddr) != "" {
+		valid, _, cppHash, vErr := s.VerifyArenaReplayWithRuleCore(ctx, uint32(in.Seed), in.ActionLog)
+		if vErr == nil {
+			ok := valid && (in.StateHashUint64 == 0 || cppHash == in.StateHashUint64)
+			in.RuleCoreVerified = &ok
+		}
 	}
 	boardID := strings.TrimSpace(in.BoardID)
 	if boardID == "" {

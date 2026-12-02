@@ -292,8 +292,27 @@ func (r *Registry) listInstances(ctx context.Context, localState InstanceState, 
 	}
 	scanCtx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	keys, err := r.redis.Keys(scanCtx, "mv:rt:inst:*").Result()
-	if err != nil || len(keys) == 0 {
+	var keys []string
+	seen := make(map[string]struct{})
+	var cursor uint64
+	for {
+		batch, next, err := r.redis.Scan(scanCtx, cursor, "mv:rt:inst:*", 50).Result()
+		if err != nil {
+			keys = nil
+			break
+		}
+		for _, k := range batch {
+			if _, dup := seen[k]; !dup {
+				seen[k] = struct{}{}
+				keys = append(keys, k)
+			}
+		}
+		cursor = next
+		if cursor == 0 {
+			break
+		}
+	}
+	if len(keys) == 0 {
 		return []InstanceInfo{{
 			InstanceID:  r.instanceID,
 			State:       localState,

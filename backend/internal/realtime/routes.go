@@ -7,7 +7,9 @@ import (
 	"errors"
 	"miniverse/backend/internal/gamebackend"
 	"miniverse/backend/internal/telemetry"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -71,9 +73,33 @@ func New(cfg ServiceConfig) *Service {
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
-			CheckOrigin:     func(*http.Request) bool { return true },
+			CheckOrigin:     func(r *http.Request) bool { return checkWSOrigin(r, cfg.Sandbox) },
 		},
 	}
+}
+
+func checkWSOrigin(r *http.Request, sandbox bool) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, r.Host) {
+		return true
+	}
+	if sandbox {
+		host := u.Hostname()
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return true
+		}
+		if strings.EqualFold(host, "localhost") {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) Registry() *Registry { return s.registry }
@@ -291,11 +317,7 @@ func (s *Service) handleInternalDrain(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized_internal"})
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), s.cfg.MaxDrainTimeout)
-		defer cancel()
-		_ = s.registry.BeginDrain(ctx)
-	}()
+	s.registry.StartDrain(s.cfg.MaxDrainTimeout)
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"status":      "draining",
 		"instance_id": s.registry.InstanceID(),
@@ -303,6 +325,13 @@ func (s *Service) handleInternalDrain(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleWS(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.GameBackend != nil && !s.cfg.GameBackend.AllowRequest(s.cfg.GameBackend.ClientIP(r), time.Now()) {
+		if s.cfg.Telemetry != nil {
+			s.cfg.Telemetry.RecordRateLimit()
+		}
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
+		return
+	}
 	ws, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return

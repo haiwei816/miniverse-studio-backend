@@ -45,22 +45,9 @@ func (d *DirectSettler) Settle(ctx context.Context, req SettlementRequest) error
 	if d == nil || d.GameBackend == nil {
 		return nil
 	}
-	verified := d.verifyReplayBestEffort(ctx, req)
-	payload := buildSettlementPayload(req, verified)
+	payload := buildSettlementPayload(req)
 	_, err := d.GameBackend.SettleRealtimeMatch(ctx, payload)
 	return err
-}
-
-func (d *DirectSettler) verifyReplayBestEffort(ctx context.Context, req SettlementRequest) *bool {
-	if strings.TrimSpace(d.GameBackend.RuleCoreAddr) == "" || len(req.ActionLog) == 0 {
-		return nil
-	}
-	valid, _, cppHash, err := d.GameBackend.VerifyArenaReplayWithRuleCore(ctx, req.Seed, req.ActionLog)
-	if err != nil {
-		return nil
-	}
-	ok := valid && cppHash == req.StateHashUint64
-	return &ok
 }
 
 // HTTPSettler posts completed match settlements from a standalone roomserver to the API node.
@@ -75,7 +62,7 @@ func (h *HTTPSettler) Settle(ctx context.Context, req SettlementRequest) error {
 	if base == "" {
 		return fmt.Errorf("empty_api_base_url")
 	}
-	payload := buildSettlementPayload(req, nil)
+	payload := buildSettlementPayload(req)
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -103,7 +90,7 @@ func (h *HTTPSettler) Settle(ctx context.Context, req SettlementRequest) error {
 	return nil
 }
 
-func buildSettlementPayload(req SettlementRequest, verified *bool) gamebackend.RealtimeMatchSettlement {
+func buildSettlementPayload(req SettlementRequest) gamebackend.RealtimeMatchSettlement {
 	results := make([]gamebackend.RealtimePlayerResult, 0, len(req.Ranked))
 	for _, r := range req.Ranked {
 		results = append(results, gamebackend.RealtimePlayerResult{
@@ -113,20 +100,21 @@ func buildSettlementPayload(req SettlementRequest, verified *bool) gamebackend.R
 		})
 	}
 	return gamebackend.RealtimeMatchSettlement{
-		MatchID:          req.MatchID,
-		GameID:           req.GameID,
-		RoomID:           req.RoomID,
-		InstanceID:       req.InstanceID,
-		BoardID:          req.BoardID,
-		Season:           req.Season,
-		Seed:             int64(req.Seed),
-		TickCount:        req.TickCount,
-		WinnerID:         req.WinnerID,
-		StateHash:        req.StateHash,
-		Suspicious:       req.SuspiciousInputs > 0,
-		RuleCoreVerified: verified,
-		RewardItem:       req.RewardItem,
-		WinnerReward:     req.WinnerReward,
-		Results:          results,
+		MatchID:         req.MatchID,
+		GameID:          req.GameID,
+		RoomID:          req.RoomID,
+		InstanceID:      req.InstanceID,
+		BoardID:         req.BoardID,
+		Season:          req.Season,
+		Seed:            int64(req.Seed),
+		TickCount:       req.TickCount,
+		WinnerID:        req.WinnerID,
+		StateHash:       req.StateHash,
+		StateHashUint64: req.StateHashUint64,
+		ActionLog:       req.ActionLog,
+		Suspicious:      req.SuspiciousInputs > 0,
+		RewardItem:      req.RewardItem,
+		WinnerReward:    req.WinnerReward,
+		Results:         results,
 	}
 }

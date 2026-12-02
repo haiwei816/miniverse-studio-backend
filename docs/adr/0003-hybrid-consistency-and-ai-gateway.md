@@ -1,7 +1,7 @@
 # ADR-0003：分级一致性模型、分布式韧性与统一四钩子 AI 安全网关
 
 - 状态：已采纳（2026-11-26，演进自 [ADR-0001](0001-modular-monolith.md)）
-- 关联文档：[升级总控方案](../UPGRADE_MASTER_PLAN.md)
+- 关联文档：[系统架构全景与设计权衡（docs/architecture.md）](../architecture.md)
 
 ## 1. 背景
 

@@ -63,10 +63,23 @@ type MatchTicketResponse struct {
 	MaxTicks      int      `json:"max_ticks,omitempty"`
 }
 
+const (
+	queueTTL       = 2 * time.Minute
+	assignmentTTL  = 2 * time.Minute
+	maxAssignments = 4096
+)
+
 type queueGroup struct {
-	queueID string
-	req     MatchRequest
-	players []string
+	queueID   string
+	req       MatchRequest
+	players   []string
+	createdAt time.Time
+}
+
+type assignmentEntry struct {
+	gameID    string
+	createdAt time.Time
+	tickets   map[string]MatchTicketResponse
 }
 
 type roomRoster struct {
@@ -83,31 +96,66 @@ type Matchmaker struct {
 	cfg         MatchmakerConfig
 	mu          sync.Mutex
 	queues      map[string]*queueGroup
-	assignments map[string]map[string]MatchTicketResponse
-	queueGames  map[string]string
+	assignments map[string]assignmentEntry
 	rosters     map[string]*roomRoster
+	nowFn       func() time.Time
 }
 
 func NewMatchmaker(cfg MatchmakerConfig) *Matchmaker {
 	return &Matchmaker{
 		cfg:         cfg,
 		queues:      make(map[string]*queueGroup),
-		assignments: make(map[string]map[string]MatchTicketResponse),
-		queueGames:  make(map[string]string),
+		assignments: make(map[string]assignmentEntry),
 		rosters:     make(map[string]*roomRoster),
+		nowFn:       time.Now,
+	}
+}
+
+func (m *Matchmaker) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+func (m *Matchmaker) sweepExpiredLocked(now time.Time) {
+	for k, grp := range m.queues {
+		if now.Sub(grp.createdAt) > queueTTL {
+			delete(m.queues, k)
+		}
+	}
+	for qid, entry := range m.assignments {
+		if now.Sub(entry.createdAt) > assignmentTTL {
+			delete(m.assignments, qid)
+		}
+	}
+	for len(m.assignments) >= maxAssignments {
+		var oldestID string
+		var oldestT time.Time
+		for qid, entry := range m.assignments {
+			if oldestID == "" || entry.createdAt.Before(oldestT) {
+				oldestID = qid
+				oldestT = entry.createdAt
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(m.assignments, oldestID)
 	}
 }
 
 func (m *Matchmaker) EnqueueMatch(ctx context.Context, req MatchRequest) (MatchTicketResponse, error) {
 	req = normalizeMatchReq(req)
 	qKey := req.GameID + ":" + req.Mode
+	now := m.now()
 
 	m.mu.Lock()
+	m.sweepExpiredLocked(now)
 	grp := m.queues[qKey]
 	if grp == nil {
-		grp = &queueGroup{queueID: newID("mq"), req: req}
+		grp = &queueGroup{queueID: newID("mq"), req: req, createdAt: now}
 		m.queues[qKey] = grp
-		m.queueGames[grp.queueID] = req.GameID
 	}
 	if !containsStr(grp.players, req.PlayerID) {
 		grp.players = append(grp.players, req.PlayerID)
@@ -132,7 +180,12 @@ func (m *Matchmaker) EnqueueMatch(ctx context.Context, req MatchRequest) (MatchT
 		return MatchTicketResponse{}, err
 	}
 	m.mu.Lock()
-	m.assignments[grp.queueID] = tickets
+	m.sweepExpiredLocked(m.now())
+	m.assignments[grp.queueID] = assignmentEntry{
+		gameID:    req.GameID,
+		createdAt: m.now(),
+		tickets:   tickets,
+	}
 	m.mu.Unlock()
 	return tickets[req.PlayerID], nil
 }
@@ -140,18 +193,16 @@ func (m *Matchmaker) EnqueueMatch(ctx context.Context, req MatchRequest) (MatchT
 func (m *Matchmaker) QueueStatus(gameID, queueID, playerID string) (MatchTicketResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.sweepExpiredLocked(m.now())
 
-	if g, ok := m.queueGames[queueID]; !ok || g != gameID {
-		return MatchTicketResponse{}, errors.New("queue_not_found")
-	}
-	if perPlayer, ok := m.assignments[queueID]; ok {
-		if tkt, found := perPlayer[playerID]; found {
+	if entry, ok := m.assignments[queueID]; ok && entry.gameID == gameID {
+		if tkt, found := entry.tickets[playerID]; found {
 			return tkt, nil
 		}
 		return MatchTicketResponse{}, errors.New("player_not_in_match")
 	}
 	for _, grp := range m.queues {
-		if grp.queueID == queueID {
+		if grp.queueID == queueID && grp.req.GameID == gameID {
 			if !containsStr(grp.players, playerID) {
 				return MatchTicketResponse{}, errors.New("player_not_in_queue")
 			}
@@ -167,6 +218,9 @@ func (m *Matchmaker) QueueStatus(gameID, queueID, playerID string) (MatchTicketR
 }
 
 func (m *Matchmaker) CreateRoom(ctx context.Context, req CreateRoomRequest) (MatchTicketResponse, error) {
+	m.mu.Lock()
+	m.sweepExpiredLocked(m.now())
+	m.mu.Unlock()
 	roster := normalizeRoster(req.CreatorID, req.Players)
 	mr := normalizeMatchReq(MatchRequest{
 		GameID:       req.GameID,

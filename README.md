@@ -114,6 +114,7 @@ node scripts/integration.mjs
 - [MCP 服务与 AI Ops Agent 运维指南（docs/mcp-ops-agent.md）](file:///d:/MVP/miniverse-studio-backend/docs/mcp-ops-agent.md)
 - [ADR-0003：分级一致性、Fencing Lock 与四钩子 AI 网关](file:///d:/MVP/miniverse-studio-backend/docs/adr/0003-hybrid-consistency-and-ai-gateway.md)
 - [性能压测报告与实测数据（docs/verification/PERFORMANCE_BENCHMARK.md）](file:///d:/MVP/miniverse-studio-backend/docs/verification/PERFORMANCE_BENCHMARK.md)
+- [代码自检修复记录与工程权衡（docs/verification/CODE_REVIEW_FIXES.md）](file:///d:/MVP/miniverse-studio-backend/docs/verification/CODE_REVIEW_FIXES.md)
 - [HTTP / WS 接口契约（docs/api.md）](file:///d:/MVP/miniverse-studio-backend/docs/api.md)
 - [C++20 RuleCore 确定性规则引擎（docs/rulecore.md）](file:///d:/MVP/miniverse-studio-backend/docs/rulecore.md)
 - [背包库存、邮件与流水账本（docs/mail-inventory.md）](file:///d:/MVP/miniverse-studio-backend/docs/mail-inventory.md)

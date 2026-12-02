@@ -54,9 +54,9 @@ GM token 和玩家 token 完全分离。POST /gm/login 接受 username、passwor
 | GET /audit | 最近 200 条管理写操作审计 |
 | GET /failures | 授权游戏的失败管理操作和非法分数/回放异常；不记录凭据或请求正文 |
 | GET /boards | 查看当前游戏的排行榜配置、规则校验版本、require_ticket 与结算状态 |
-| POST /requests | id、kind=reward/activity/activity_stop/board_upsert/season_settle/player_ban、reason、payload；稳定 id 防重复，变更 payload 返回409 |
+| POST /requests | id、kind=reward/reward_batch/activity/activity_stop/board_upsert/season_settle/player_ban/remediation_batch/remediation_undo/instance_drain、reason、payload；稳定 id 防重复，变更 payload 返回409 |
 | GET /requests | 申请状态与执行记录 |
-| POST /requests/{id}/approve、cancel | reason 必填；独立审核通过时原子发奖/发布并审计 |
+| POST /requests/{id}/approve、cancel | reason 必填；独立审核通过时原子发奖/发布/摘流并审计 |
 | POST /activities/{id}/stop | reason；停止活动 |
 | GET /activities/{id}/versions | 读取历史，复制为更大版本号申请以回滚 |
 | PUT /announcements/{id} | body、expires_at、reason |
@@ -65,7 +65,20 @@ GM token 和玩家 token 完全分离。POST /gm/login 接受 username、passwor
 | POST /planner/validate | config、events=[{amount,time}]；Schema + 业务校验 + 模拟 |
 | GET /planner/runs | mock 评测统计，真实 AI 未验证 |
 
-奖励 payload：`{"players":["UID"],"item":"wood","amount":10}`，每批最多100人。活动结构参考 backend/internal/service/activity.schema.json。每日任务/签到按服务端 UTC 日历分桶，签到目标固定1；活动新版采用独立进度空间。S8 发布与回滚均需原因和另一位审核人。
+奖励 payload：`{"players":["UID"],"item":"wood","amount":10}`，每批小规模直发或走 `reward_batch` Transactional Outbox。活动结构参考 [activity.schema.json](file:///d:/MVP/miniverse-studio-backend/backend/internal/gamebackend/activity.schema.json)。每日任务/签到按服务端 UTC 日历分桶，签到目标固定1；活动新版采用独立进度空间。S8 发布与回滚均需原因和另一位审核人。
+
+## 实时联机与房间接口（Real-Time Runtime）
+
+| 接口 | 说明 |
+| --- | --- |
+| POST /v1/games/{game}/realtime/matchmake | 2–4 人匹配排队；凑齐后创建 20Hz `arena-v1` 房间并返回签名 `RoomTicket` 与 `/v1/realtime/ws` |
+| GET /v1/games/{game}/realtime/matchmake/{queue} | 轮询排队状态，匹配成功后返回当前玩家的签名 `RoomTicket` |
+| POST /v1/games/{game}/realtime/rooms | 按指定 `players`（默认单人练习）即时创建房间；实例 `Draining` 时返回 `503 realtime_instance_draining` |
+| POST /v1/games/{game}/realtime/rooms/{room}/join | 房间花名册内成员获取签名 `RoomTicket` |
+| GET /v1/realtime/ws | WebSocket 升级（通过 Query `?ticket=...&last_seq=...` 或首帧 `hello` 鉴权，带单 IP 限流与 `Origin` 同源校验）；推送 `welcome`（`fresh`/`delta_catchup`/`snapshot_fallback`）、`tick_delta`、`pong`、`match_over` |
+| GET /gm/games/{game}/realtime/overview | GM `read` 权限查看实例状态（`Running`/`Draining`/`Shutdown`）、活跃房间与实时遥测 |
+| POST /gm/games/{game}/realtime/resume | GM `write` 权限将已摘流实例恢复为 `Running` |
+| POST /internal/realtime/settle & /drain | 供独立房服 `cmd/roomserver` 回写幂等结算（含 `action_log` 送交 C++20 `RuleCore` 校验）及内网摘流（受 `X-Internal-Secret` 保护） |
 
 ## 保证边界
 

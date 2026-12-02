@@ -3,6 +3,7 @@ package realtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"miniverse/backend/internal/telemetry"
 	"net/http"
 	"net/http/httptest"
@@ -306,6 +307,106 @@ func TestBeginDrainRejectsNewRoomsAndWaitsForRunning(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected running room to settle before BeginDrain completed")
+	}
+}
+
+type failingSettler struct{}
+
+func (failingSettler) Settle(context.Context, SettlementRequest) error {
+	return errors.New("db_connection_lost")
+}
+
+func TestMatchmakerSweepsExpiredQueuesAndAssignments(t *testing.T) {
+	reg := NewRegistry("rt-sweep", nil, nil)
+	defer reg.Close()
+
+	clock := time.Unix(1_700_000_000, 0)
+	mm := NewMatchmaker(MatchmakerConfig{
+		Registry:     reg,
+		TicketSecret: []byte("sweep-secret-1234567890abcdef"),
+		TickInterval: 20 * time.Millisecond,
+	})
+	mm.nowFn = func() time.Time { return clock }
+
+	// Player 1 queues and stays unmatched -> becomes stale after queueTTL.
+	r1, err := mm.EnqueueMatch(context.Background(), MatchRequest{
+		GameID:     "sky-island",
+		PlayerID:   "stale-p1",
+		MinPlayers: 2,
+		MaxTicks:   5,
+	})
+	if err != nil || r1.Status != "queued" {
+		t.Fatalf("unexpected r1: %+v err=%v", r1, err)
+	}
+
+	// Advance clock past queueTTL; next QueueStatus/CreateRoom sweeps stale queue.
+	clock = clock.Add(queueTTL + time.Second)
+	if _, err := mm.QueueStatus("sky-island", r1.QueueID, "stale-p1"); err == nil {
+		t.Fatal("expected stale queue to be evicted after queueTTL")
+	}
+
+	// Create and settle a matched queue, then confirm assignment entry also expires.
+	_, _ = mm.EnqueueMatch(context.Background(), MatchRequest{GameID: "sky-island", PlayerID: "p-a", MinPlayers: 2, MaxTicks: 5})
+	matched, err := mm.EnqueueMatch(context.Background(), MatchRequest{GameID: "sky-island", PlayerID: "p-b", MinPlayers: 2, MaxTicks: 5})
+	if err != nil || matched.Status != "matched" {
+		t.Fatalf("expected match, got %+v err=%v", matched, err)
+	}
+	if rm, ok := reg.GetRoom(matched.RoomID); ok {
+		rm.Wait()
+	}
+
+	clock = clock.Add(assignmentTTL + time.Second)
+	if _, err := mm.QueueStatus("sky-island", matched.QueueID, "p-a"); err == nil {
+		t.Fatal("expected matched assignment to be evicted after assignmentTTL")
+	}
+}
+
+func TestWSOriginValidationAndSettleFailureTelemetry(t *testing.T) {
+	sameOrigin := httptest.NewRequest(http.MethodGet, "http://play.miniverse.local/v1/realtime/ws", nil)
+	sameOrigin.Host = "play.miniverse.local"
+	sameOrigin.Header.Set("Origin", "https://play.miniverse.local")
+	if !checkWSOrigin(sameOrigin, false) {
+		t.Fatal("same-host origin should be allowed in production")
+	}
+
+	evilOrigin := httptest.NewRequest(http.MethodGet, "http://play.miniverse.local/v1/realtime/ws", nil)
+	evilOrigin.Host = "play.miniverse.local"
+	evilOrigin.Header.Set("Origin", "https://evil.example")
+	if checkWSOrigin(evilOrigin, false) {
+		t.Fatal("cross-origin WS request must be rejected outside sandbox")
+	}
+
+	loopbackOrigin := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/v1/realtime/ws", nil)
+	loopbackOrigin.Host = "127.0.0.1:18080"
+	loopbackOrigin.Header.Set("Origin", "http://localhost:18082")
+	if !checkWSOrigin(loopbackOrigin, true) {
+		t.Fatal("sandbox should allow local loopback cross-port web UI origins")
+	}
+
+	emptyOrigin := httptest.NewRequest(http.MethodGet, "http://play.miniverse.local/v1/realtime/ws", nil)
+	emptyOrigin.Host = "play.miniverse.local"
+	if !checkWSOrigin(emptyOrigin, false) {
+		t.Fatal("non-browser client without Origin header should be allowed")
+	}
+
+	tel := telemetry.New()
+	rm := NewRoom(RoomConfig{
+		RoomID:       "rm_fail_settle",
+		MatchID:      "mt_fail_settle",
+		GameID:       "sky-island",
+		InstanceID:   "rt-test",
+		Seed:         11,
+		MaxTicks:     3,
+		TickInterval: 5 * time.Millisecond,
+		Players:      []string{"p1"},
+		Settler:      failingSettler{},
+		Telemetry:    tel,
+	})
+	rm.Wait()
+
+	events := tel.RecentEvents("sky-island", "", "", "realtime_settle_failed", 10)
+	if len(events) == 0 || events[0].ErrorCode != "realtime_settle_failed" {
+		t.Fatalf("expected realtime_settle_failed event in telemetry, got %+v", events)
 	}
 }
 

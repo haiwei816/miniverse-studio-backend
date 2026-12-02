@@ -2,6 +2,7 @@ package realtime
 
 import (
 	"context"
+	"log/slog"
 	"miniverse/backend/internal/telemetry"
 	"sort"
 	"sync"
@@ -291,8 +292,7 @@ func (r *Room) finishAndSettle() {
 		c.TrySend(finalFrame)
 	}
 	if r.cfg.Settler != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = r.cfg.Settler.Settle(ctx, SettlementRequest{
+		req := SettlementRequest{
 			MatchID:          r.cfg.MatchID,
 			GameID:           r.cfg.GameID,
 			RoomID:           r.cfg.RoomID,
@@ -309,8 +309,40 @@ func (r *Room) finishAndSettle() {
 			SuspiciousInputs: r.arena.SuspiciousInputs,
 			ActionLog:        r.arena.ActionLog(),
 			Ranked:           ranked,
-		})
-		cancel()
+		}
+		var err error
+		for attempt := 0; attempt < 2; attempt++ {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err = r.cfg.Settler.Settle(ctx, req)
+			cancel()
+			if err == nil {
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		if err != nil {
+			slog.Error("realtime match settlement failed",
+				"match_id", r.cfg.MatchID,
+				"room_id", r.cfg.RoomID,
+				"game_id", r.cfg.GameID,
+				"err", err,
+			)
+			if r.cfg.Telemetry != nil {
+				r.cfg.Telemetry.RecordEvent(telemetry.Event{
+					GameID:     r.cfg.GameID,
+					Category:   "realtime_settle",
+					Method:     "INTERNAL",
+					Path:       "/internal/realtime/settle",
+					StatusCode: 500,
+					ErrorCode:  "realtime_settle_failed",
+					Detail: map[string]any{
+						"match_id": r.cfg.MatchID,
+						"room_id":  r.cfg.RoomID,
+						"error":    err.Error(),
+					},
+				})
+			}
+		}
 	}
 }
 
