@@ -213,12 +213,17 @@ func (r *Registry) Snapshot(ctx context.Context, gameID string) map[string]any {
 		"instances":   instances,
 		"rooms":       localRooms,
 		"metrics": map[string]any{
-			"ws_connections_active": metrics.WSConnectionsActive,
-			"rooms_active":          metrics.RoomsActive,
-			"room_tick_p99_ms":      metrics.RoomTickP99MS,
-			"room_slow_drops_total": metrics.RoomSlowClientDrops,
-			"room_reconnects_total": metrics.RoomReconnectsTotal,
-			"matches_settled_total": metrics.MatchesSettledTotal,
+			"ws_connections_active":  metrics.WSConnectionsActive,
+			"rooms_active":           metrics.RoomsActive,
+			"room_tick_p50_us":       metrics.RoomTickP50US,
+			"room_tick_p99_us":       metrics.RoomTickP99US,
+			"room_tick_max_us":       metrics.RoomTickMaxUS,
+			"room_input_drops_total": metrics.RoomInputDrops,
+			"room_slow_drops_total":  metrics.RoomSlowClientDrops,
+			"room_reconnects_total":  metrics.RoomReconnectsTotal,
+			"matches_settled_total":  metrics.MatchesSettledTotal,
+			"goroutines":             metrics.Goroutines,
+			"process_sys_bytes":      metrics.ProcessSysBytes,
 		},
 	}
 }

@@ -10,18 +10,54 @@ import (
 )
 
 const (
-	writeWait      = 3 * time.Second
-	pongWait       = 15 * time.Second
-	pingPeriod     = 5 * time.Second
-	maxMessageSize = 8192
-	sendQueueCap   = 64
+	writeWait          = 3 * time.Second
+	pongWait           = 15 * time.Second
+	pingPeriod         = 5 * time.Second
+	maxMessageSize     = 8192
+	sendQueueCap       = 64
+	inputRatePerSec    = 40.0
+	inputBurst         = 60.0
+	inputFloodDropLimit = 200
 )
+
+type tokenBucket struct {
+	tokens float64
+	burst  float64
+	rate   float64
+	last   time.Time
+}
+
+func newTokenBucket(rate, burst float64) tokenBucket {
+	return tokenBucket{tokens: burst, burst: burst, rate: rate, last: time.Now()}
+}
+
+func (b *tokenBucket) Allow(now time.Time) bool {
+	if b.rate <= 0 || b.burst <= 0 {
+		return true
+	}
+	if b.last.IsZero() {
+		b.last = now
+		b.tokens = b.burst
+	}
+	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
+		b.tokens += elapsed * b.rate
+		if b.tokens > b.burst {
+			b.tokens = b.burst
+		}
+		b.last = now
+	}
+	if b.tokens < 1.0 {
+		return false
+	}
+	b.tokens -= 1.0
+	return true
+}
 
 // ClientConn wraps one WebSocket connection with separated readPump and writePump goroutines.
 //
 // Concurrency invariants:
 //   - Only the Room Actor (or Close) closes sendCh via closeOnce.
-//   - TrySend never blocks the Room Actor: if sendCh (cap=64) is full, the slow client is
+//   - TrySend / TrySendRaw never block the Room Actor: if sendCh (cap=64) is full, the slow client is
 //     force-closed and dropped so one stalled TCP receiver never stalls room ticks.
 //   - writePump is the sole writer to ws.Conn; readPump is the sole reader.
 type ClientConn struct {
@@ -32,6 +68,7 @@ type ClientConn struct {
 	drainOnce sync.Once
 	closedCh  chan struct{}
 	drainCh   chan struct{}
+	limiter   tokenBucket
 	onInput   func(ClientFrame)
 	onClose   func(*ClientConn)
 	tel       *telemetry.Recorder
@@ -45,6 +82,7 @@ func NewClientConn(playerID string, ws *websocket.Conn, tel *telemetry.Recorder,
 		sendCh:   make(chan []byte, sendQueueCap),
 		closedCh: make(chan struct{}),
 		drainCh:  make(chan struct{}),
+		limiter:  newTokenBucket(inputRatePerSec, inputBurst),
 		onInput:  onInput,
 		onClose:  onClose,
 		tel:      tel,
@@ -63,6 +101,10 @@ func (c *ClientConn) TrySend(frame ServerFrame) bool {
 	if err != nil {
 		return false
 	}
+	return c.TrySendRaw(raw)
+}
+
+func (c *ClientConn) TrySendRaw(raw []byte) bool {
 	select {
 	case <-c.closedCh:
 		return false
@@ -117,10 +159,22 @@ func (c *ClientConn) readPump() {
 	c.ws.SetPongHandler(func(string) error {
 		return c.ws.SetReadDeadline(time.Now().Add(pongWait))
 	})
+	drops := 0
 	for {
 		_, data, err := c.ws.ReadMessage()
 		if err != nil {
 			return
+		}
+		if !c.limiter.Allow(time.Now()) {
+			if c.tel != nil {
+				c.tel.RecordRoomInputDrop()
+			}
+			drops++
+			if drops > inputFloodDropLimit {
+				c.Close("input_flood")
+				return
+			}
+			continue
 		}
 		var frame ClientFrame
 		if json.Unmarshal(data, &frame) != nil {

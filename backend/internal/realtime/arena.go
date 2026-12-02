@@ -22,6 +22,7 @@ type PlayerState struct {
 	Score         int64  `json:"score"`
 	DashReadyTick int    `json:"dash_ready_tick"`
 	Connected     bool   `json:"connected"`
+	LastInputSeq  uint64 `json:"last_input_seq"`
 }
 
 type OrbState struct {
@@ -32,16 +33,20 @@ type OrbState struct {
 }
 
 type TickDeltaView struct {
-	Seq     uint64        `json:"seq"`
-	Tick    int           `json:"tick"`
-	Players []PlayerState `json:"players"`
-	Orbs    []OrbState    `json:"orbs"`
+	Seq         uint64        `json:"seq"`
+	Tick        int           `json:"tick"`
+	Keyframe    bool          `json:"keyframe,omitempty"`
+	Players     []PlayerState `json:"players,omitempty"`
+	Orbs        []OrbState    `json:"orbs,omitempty"`
+	OrbsAdded   []OrbState    `json:"orbs_added,omitempty"`
+	OrbsRemoved []uint32      `json:"orbs_removed,omitempty"`
 }
 
 type PlayerInputCmd struct {
 	DX   int32
 	DY   int32
 	Dash bool
+	Seq  uint64
 }
 
 // XorShift32 matches rulecore/rng.hpp bit-for-bit for deterministic replay auditing.
@@ -77,18 +82,20 @@ func packInputAction(dx, dy int32, dash bool) uint32 {
 
 // ArenaState owns authoritative 20Hz simulation state inside a single Room Actor goroutine.
 type ArenaState struct {
-	Seed             uint32
-	RNG              uint32
-	Tick             int
-	MaxTicks         int
-	NextOrbID        uint32
-	Players          []PlayerState
-	playerIdx        map[string]int
-	pendingInputs    map[string]PlayerInputCmd
-	Orbs             []OrbState
-	StateHash        uint64
-	SuspiciousInputs int
-	actionLog        []uint32
+	Seed                 uint32
+	RNG                  uint32
+	Tick                 int
+	MaxTicks             int
+	NextOrbID            uint32
+	Players              []PlayerState
+	lastBroadcastPlayers []PlayerState
+	playerIdx            map[string]int
+	pendingInputs        map[string]PlayerInputCmd
+	lastInputSeq         map[string]uint64
+	Orbs                 []OrbState
+	StateHash            uint64
+	SuspiciousInputs     int
+	actionLog            []uint32
 }
 
 func NewArenaState(seed uint32, playerIDs []string, maxTicks int) *ArenaState {
@@ -100,32 +107,43 @@ func NewArenaState(seed uint32, playerIDs []string, maxTicks int) *ArenaState {
 	}
 	spawns := [4][2]int32{{150, 150}, {850, 850}, {150, 850}, {850, 150}}
 	players := make([]PlayerState, len(playerIDs))
+	lastBroadcast := make([]PlayerState, len(playerIDs))
 	idxMap := make(map[string]int, len(playerIDs))
 	for i, pid := range playerIDs {
 		sp := spawns[i%len(spawns)]
 		players[i] = PlayerState{PlayerID: pid, X: sp[0], Y: sp[1], Connected: true}
+		lastBroadcast[i] = players[i]
 		idxMap[pid] = i
 	}
 	h := fnv1aHash32(14695981039346656037, seed)
 	h = fnv1aHash32(h, uint32(len(players)))
 	st := &ArenaState{
-		Seed:          seed,
-		RNG:           seed,
-		MaxTicks:      maxTicks,
-		NextOrbID:     1,
-		Players:       players,
-		playerIdx:     idxMap,
-		pendingInputs: make(map[string]PlayerInputCmd, len(players)),
-		StateHash:     h,
-		actionLog:     []uint32{uint32(len(players))},
+		Seed:                 seed,
+		RNG:                  seed,
+		MaxTicks:             maxTicks,
+		NextOrbID:            1,
+		Players:              players,
+		lastBroadcastPlayers: lastBroadcast,
+		playerIdx:            idxMap,
+		pendingInputs:        make(map[string]PlayerInputCmd, len(players)),
+		lastInputSeq:         make(map[string]uint64, len(players)),
+		StateHash:            h,
+		actionLog:            []uint32{uint32(len(players))},
 	}
 	return st
 }
 
 func (a *ArenaState) QueueInput(playerID string, cmd PlayerInputCmd) {
-	if _, ok := a.playerIdx[playerID]; ok {
-		a.pendingInputs[playerID] = cmd
+	if _, ok := a.playerIdx[playerID]; !ok {
+		return
 	}
+	if cmd.Seq > 0 {
+		if cmd.Seq <= a.lastInputSeq[playerID] {
+			return
+		}
+		a.lastInputSeq[playerID] = cmd.Seq
+	}
+	a.pendingInputs[playerID] = cmd
 }
 
 func (a *ArenaState) SetConnected(playerID string, connected bool) {
@@ -135,17 +153,23 @@ func (a *ArenaState) SetConnected(playerID string, connected bool) {
 }
 
 func (a *ArenaState) StepTick() TickDeltaView {
+	var orbsAdded []OrbState
 	if a.Tick%10 == 0 && len(a.Orbs) < MaxActiveOrbs {
 		ox := int32(50 + XorShift32(&a.RNG)%901)
 		oy := int32(50 + XorShift32(&a.RNG)%901)
 		oval := int32(10 + (XorShift32(&a.RNG)%3)*5)
-		a.Orbs = append(a.Orbs, OrbState{ID: a.NextOrbID, X: ox, Y: oy, Value: oval})
+		orb := OrbState{ID: a.NextOrbID, X: ox, Y: oy, Value: oval}
+		a.Orbs = append(a.Orbs, orb)
+		orbsAdded = append(orbsAdded, orb)
 		a.NextOrbID++
 	}
 
 	for i := range a.Players {
 		p := &a.Players[i]
 		cmd := a.pendingInputs[p.PlayerID]
+		if cmd.Seq > p.LastInputSeq {
+			p.LastInputSeq = cmd.Seq
+		}
 		dx, dy, dashApplied := a.validateAndClampInput(p, cmd)
 		p.X = clampRange(p.X+dx, 0, ArenaSize)
 		p.Y = clampRange(p.Y+dy, 0, ArenaSize)
@@ -153,10 +177,32 @@ func (a *ArenaState) StepTick() TickDeltaView {
 	}
 	clear(a.pendingInputs)
 
-	a.resolveOrbPickups()
+	orbsRemoved := a.resolveOrbPickups()
 	a.updateStateHash()
 	a.Tick++
-	return a.DeltaView(uint64(a.Tick))
+
+	seq := uint64(a.Tick)
+	keyframe := a.Tick == 1 || a.Tick%20 == 0
+	var out TickDeltaView
+	if keyframe {
+		out = a.DeltaView(seq)
+	} else {
+		var changed []PlayerState
+		for i, p := range a.Players {
+			if p != a.lastBroadcastPlayers[i] {
+				changed = append(changed, p)
+			}
+		}
+		out = TickDeltaView{
+			Seq:         seq,
+			Tick:        a.Tick,
+			Players:     changed,
+			OrbsAdded:   orbsAdded,
+			OrbsRemoved: orbsRemoved,
+		}
+	}
+	copy(a.lastBroadcastPlayers, a.Players)
+	return out
 }
 
 func (a *ArenaState) validateAndClampInput(p *PlayerState, cmd PlayerInputCmd) (dx, dy int32, dashApplied bool) {
@@ -176,7 +222,8 @@ func (a *ArenaState) validateAndClampInput(p *PlayerState, cmd PlayerInputCmd) (
 	return clampRange(cmd.DX, -limit, limit), clampRange(cmd.DY, -limit, limit), dashApplied
 }
 
-func (a *ArenaState) resolveOrbPickups() {
+func (a *ArenaState) resolveOrbPickups() []uint32 {
+	var removed []uint32
 	for i := range a.Players {
 		p := &a.Players[i]
 		for j := 0; j < len(a.Orbs); {
@@ -184,12 +231,14 @@ func (a *ArenaState) resolveOrbPickups() {
 			dy := p.Y - a.Orbs[j].Y
 			if dx*dx+dy*dy <= PickupRadiusSq {
 				p.Score += int64(a.Orbs[j].Value)
+				removed = append(removed, a.Orbs[j].ID)
 				a.Orbs = append(a.Orbs[:j], a.Orbs[j+1:]...)
 				continue
 			}
 			j++
 		}
 	}
+	return removed
 }
 
 func (a *ArenaState) updateStateHash() {
@@ -208,7 +257,7 @@ func (a *ArenaState) DeltaView(seq uint64) TickDeltaView {
 	copy(players, a.Players)
 	orbs := make([]OrbState, len(a.Orbs))
 	copy(orbs, a.Orbs)
-	return TickDeltaView{Seq: seq, Tick: a.Tick, Players: players, Orbs: orbs}
+	return TickDeltaView{Seq: seq, Tick: a.Tick, Keyframe: true, Players: players, Orbs: orbs}
 }
 
 func (a *ArenaState) ActionLog() []uint32 {

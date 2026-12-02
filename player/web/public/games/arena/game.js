@@ -23,7 +23,7 @@
   let ws = null;
   let ticketInfo = null;
   let lastSeq = 0;
-  let state = { players: [], orbs: [] };
+  let state = { initialized: false, players: [], orbs: [] };
   let renderPos = new Map();
   let keys = new Set();
   let inputSeq = 0;
@@ -60,8 +60,42 @@
   }
 
   function applyDelta(players, orbs) {
+    state.initialized = true;
     state.players = players || [];
     state.orbs = orbs || [];
+    renderScoreboard();
+  }
+
+  function applyFrameDelta(frame) {
+    if (frame.keyframe || !state.initialized) {
+      applyDelta(frame.players || [], frame.orbs || []);
+      return;
+    }
+    if (Array.isArray(frame.players) && frame.players.length > 0) {
+      const byID = new Map(state.players.map((p) => [p.player_id, p]));
+      for (const p of frame.players) {
+        byID.set(p.player_id, p);
+      }
+      state.players = Array.from(byID.values());
+    }
+    // Always apply orbs_added before orbs_removed so same-tick spawn+pickup leaves no ghost orb.
+    if (Array.isArray(frame.orbs_added) && frame.orbs_added.length > 0) {
+      const existing = new Set(state.orbs.map((o) => o.id));
+      for (const o of frame.orbs_added) {
+        if (!existing.has(o.id)) {
+          state.orbs.push(o);
+          existing.add(o.id);
+        }
+      }
+    }
+    if (Array.isArray(frame.orbs_removed) && frame.orbs_removed.length > 0) {
+      const removed = new Set(frame.orbs_removed);
+      state.orbs = state.orbs.filter((o) => !removed.has(o.id));
+    }
+    renderScoreboard();
+  }
+
+  function renderScoreboard() {
     el.scores.replaceChildren();
     state.players.forEach((p, idx) => {
       if (!renderPos.has(p.player_id)) {
@@ -105,15 +139,16 @@
         el.recovery.textContent = missed > 0 ? `${frame.recovery_mode} (+${missed})` : frame.recovery_mode;
         log(`welcome: mode=${frame.recovery_mode}, seq=${lastSeq}, missed=${missed}`);
         if (Array.isArray(frame.missed_frames) && missed > 0) {
-          const tail = frame.missed_frames[missed - 1];
-          applyDelta(tail.players, tail.orbs);
+          for (const mf of frame.missed_frames) {
+            applyFrameDelta(mf);
+          }
         } else {
           applyDelta(frame.players, frame.orbs);
         }
       } else if (frame.type === 'tick_delta') {
         lastSeq = frame.seq;
         el.seq.textContent = String(lastSeq);
-        applyDelta(frame.players, frame.orbs);
+        applyFrameDelta(frame);
       } else if (frame.type === 'match_over') {
         lastSeq = frame.seq;
         el.seq.textContent = String(lastSeq);

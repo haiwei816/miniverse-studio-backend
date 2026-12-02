@@ -4,6 +4,8 @@ package telemetry
 import (
 	"database/sql"
 	"fmt"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -12,8 +14,9 @@ import (
 )
 
 const (
-	maxSamples    = 2048
-	maxEvents     = 200
+	maxSamples     = 2048
+	maxTickSamples = 8192
+	maxEvents      = 200
 	maxRouteKeys  = 256
 	windowSeconds = 300
 )
@@ -92,10 +95,15 @@ type Snapshot struct {
 	OutboxDLQ            int64          `json:"outbox_dlq"`
 	WSConnectionsActive  int64          `json:"ws_connections_active"`
 	RoomsActive          int64          `json:"rooms_active"`
-	RoomTickP99MS        int64          `json:"room_tick_p99_ms"`
+	RoomTickP50US        int64          `json:"room_tick_p50_us"`
+	RoomTickP99US        int64          `json:"room_tick_p99_us"`
+	RoomTickMaxUS        int64          `json:"room_tick_max_us"`
+	RoomInputDrops       int64          `json:"room_input_drops"`
 	RoomSlowClientDrops  int64          `json:"room_slow_client_drops"`
 	RoomReconnectsTotal  int64          `json:"room_reconnects_total"`
 	MatchesSettledTotal  int64          `json:"matches_settled_total"`
+	Goroutines           int            `json:"goroutines"`
+	ProcessSysBytes      uint64         `json:"process_sys_bytes"`
 	RuleCoreAddr         string         `json:"rulecore_addr"`
 	RuleCoreCalls       int64          `json:"rulecore_calls"`
 	RuleCoreErrors      int64          `json:"rulecore_errors"`
@@ -130,10 +138,15 @@ type Recorder struct {
 	outboxDLQ            atomic.Int64
 	wsConnectionsActive  atomic.Int64
 	roomsActive          atomic.Int64
-	roomTickP99MS        atomic.Int64
+	roomInputDrops       atomic.Int64
 	roomSlowClientDrops  atomic.Int64
 	roomReconnectsTotal  atomic.Int64
 	matchesSettledTotal  atomic.Int64
+
+	tickMu      sync.Mutex
+	tickSamples [maxTickSamples]int64
+	tickPos     int
+	tickCount   int
 
 	ruleCoreCalls  atomic.Int64
 	ruleCoreErrors atomic.Int64
@@ -327,9 +340,43 @@ func (r *Recorder) AddRoomsActive(delta int64) {
 	}
 }
 
-func (r *Recorder) RecordRoomTickP99(ms int64) {
-	if r != nil && ms >= 0 {
-		r.roomTickP99MS.Store(ms)
+func (r *Recorder) RecordRoomTickUS(us int64) {
+	if r == nil || us < 0 {
+		return
+	}
+	r.tickMu.Lock()
+	r.tickSamples[r.tickPos] = us
+	r.tickPos = (r.tickPos + 1) % len(r.tickSamples)
+	if r.tickCount < len(r.tickSamples) {
+		r.tickCount++
+	}
+	r.tickMu.Unlock()
+}
+
+func (r *Recorder) tickPercentilesUS() (p50, p99, maxUS int64) {
+	if r == nil {
+		return 0, 0, 0
+	}
+	r.tickMu.Lock()
+	n := r.tickCount
+	if n == 0 {
+		r.tickMu.Unlock()
+		return 0, 0, 0
+	}
+	buf := make([]int64, n)
+	copy(buf, r.tickSamples[:n])
+	r.tickMu.Unlock()
+
+	slices.Sort(buf)
+	p50 = buf[int(float64(n-1)*0.50)]
+	p99 = buf[int(float64(n-1)*0.99)]
+	maxUS = buf[n-1]
+	return p50, p99, maxUS
+}
+
+func (r *Recorder) RecordRoomInputDrop() {
+	if r != nil {
+		r.roomInputDrops.Add(1)
 	}
 }
 
@@ -427,6 +474,9 @@ func (r *Recorder) Snapshot(db *sql.DB, schemaVersion int, ruleCoreAddr string) 
 	nowUnix := now.Unix()
 	cutoff := nowUnix - windowSeconds
 
+	tickP50US, tickP99US, tickMaxUS := r.tickPercentilesUS()
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
 	snap := Snapshot{
 		GeneratedAt:     nowUnix,
 		UptimeSeconds:   max(int64(0), nowUnix-r.startedAt.Unix()),
@@ -447,10 +497,15 @@ func (r *Recorder) Snapshot(db *sql.DB, schemaVersion int, ruleCoreAddr string) 
 		OutboxDLQ:            r.outboxDLQ.Load(),
 		WSConnectionsActive:  r.wsConnectionsActive.Load(),
 		RoomsActive:          r.roomsActive.Load(),
-		RoomTickP99MS:        r.roomTickP99MS.Load(),
+		RoomTickP50US:        tickP50US,
+		RoomTickP99US:        tickP99US,
+		RoomTickMaxUS:        tickMaxUS,
+		RoomInputDrops:       r.roomInputDrops.Load(),
 		RoomSlowClientDrops:  r.roomSlowClientDrops.Load(),
 		RoomReconnectsTotal:  r.roomReconnectsTotal.Load(),
 		MatchesSettledTotal:  r.matchesSettledTotal.Load(),
+		Goroutines:           runtime.NumGoroutine(),
+		ProcessSysBytes:      mem.Sys,
 		RuleCoreAddr:         ruleCoreAddr,
 		RuleCoreCalls:   r.ruleCoreCalls.Load(),
 		RuleCoreErrors:  r.ruleCoreErrors.Load(),
@@ -576,10 +631,15 @@ func PrometheusText(snap Snapshot) string {
 	writeCounter("miniverse_outbox_dlq_total", "Total outbox/consumer messages routed to DLQ", snap.OutboxDLQ)
 	writeGauge("miniverse_ws_connections_active", "Current active real-time WebSocket connections", snap.WSConnectionsActive)
 	writeGauge("miniverse_rooms_active", "Current active real-time rooms", snap.RoomsActive)
-	writeGauge("miniverse_room_tick_p99_ms", "Latest room actor tick P99 execution duration in ms", snap.RoomTickP99MS)
+	writeGauge("miniverse_room_tick_p50_us", "Latest room actor tick P50 execution duration in us", snap.RoomTickP50US)
+	writeGauge("miniverse_room_tick_p99_us", "Latest room actor tick P99 execution duration in us", snap.RoomTickP99US)
+	writeGauge("miniverse_room_tick_max_us", "Latest room actor tick max execution duration in us", snap.RoomTickMaxUS)
+	writeCounter("miniverse_room_input_drops_total", "Total client input frames dropped due to rate limiting or queue saturation", snap.RoomInputDrops)
 	writeCounter("miniverse_room_slow_drops_total", "Total slow WebSocket clients disconnected due to send buffer saturation", snap.RoomSlowClientDrops)
 	writeCounter("miniverse_room_reconnects_total", "Total successful real-time room session recoveries", snap.RoomReconnectsTotal)
 	writeCounter("miniverse_matches_settled_total", "Total real-time matches idempotently settled", snap.MatchesSettledTotal)
+	writeGauge("miniverse_goroutines", "Current active Go goroutines in process", int64(snap.Goroutines))
+	writeGauge("miniverse_process_sys_bytes", "Total bytes of memory obtained from the OS by Go runtime", int64(snap.ProcessSysBytes))
 	writeCounter("miniverse_rulecore_calls_total", "Total RuleCore gRPC calls and probes", snap.RuleCoreCalls)
 	writeCounter("miniverse_rulecore_errors_total", "Total failed RuleCore gRPC calls and probes", snap.RuleCoreErrors)
 	writeGauge("miniverse_schema_version", "Expected database migration schema version", snap.SchemaVersion)

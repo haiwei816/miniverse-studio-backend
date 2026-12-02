@@ -2,8 +2,8 @@ package realtime
 
 import (
 	"context"
+	"encoding/json"
 	"miniverse/backend/internal/telemetry"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,7 +65,6 @@ type Room struct {
 	stopOnce    sync.Once
 	stopCh      chan struct{}
 	doneCh      chan struct{}
-	tickMS      []int64
 	currentTick atomic.Int64
 }
 
@@ -121,6 +120,9 @@ func (r *Room) EnqueueInput(playerID string, frame ClientFrame) {
 	case <-r.doneCh:
 	case r.inputCh <- inputEnvelope{playerID: playerID, frame: frame}:
 	default:
+		if r.cfg.Telemetry != nil {
+			r.cfg.Telemetry.RecordRoomInputDrop()
+		}
 	}
 }
 
@@ -170,7 +172,7 @@ func (r *Room) runLoop() {
 				}
 				continue
 			}
-			r.arena.QueueInput(env.playerID, PlayerInputCmd{DX: env.frame.DX, DY: env.frame.DY, Dash: env.frame.Dash})
+			r.arena.QueueInput(env.playerID, PlayerInputCmd{DX: env.frame.DX, DY: env.frame.DY, Dash: env.frame.Dash, Seq: env.frame.Seq})
 		case <-timer.C:
 			r.stepAndBroadcast()
 			if r.arena.Finished() {
@@ -248,23 +250,23 @@ func (r *Room) stepAndBroadcast() {
 	r.ring.Push(delta)
 
 	frame := ServerFrame{
-		Type:     "tick_delta",
-		RoomID:   r.cfg.RoomID,
-		Seq:      delta.Seq,
-		Players:  delta.Players,
-		Orbs:     delta.Orbs,
-		ServerTS: time.Now().UnixMilli(),
+		Type:        "tick_delta",
+		RoomID:      r.cfg.RoomID,
+		Seq:         delta.Seq,
+		Keyframe:    delta.Keyframe,
+		Players:     delta.Players,
+		Orbs:        delta.Orbs,
+		OrbsAdded:   delta.OrbsAdded,
+		OrbsRemoved: delta.OrbsRemoved,
+		ServerTS:    time.Now().UnixMilli(),
 	}
-	for _, c := range r.clients {
-		c.TrySend(frame)
+	if raw, err := json.Marshal(frame); err == nil {
+		for _, c := range r.clients {
+			c.TrySendRaw(raw)
+		}
 	}
-	r.tickMS = append(r.tickMS, time.Since(t0).Milliseconds())
-	if len(r.tickMS) >= 20 && r.cfg.Telemetry != nil {
-		sorted := append([]int64(nil), r.tickMS...)
-		sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-		idx := min(len(sorted)-1, int(float64(len(sorted)-1)*0.99))
-		r.cfg.Telemetry.RecordRoomTickP99(sorted[idx])
-		r.tickMS = r.tickMS[:0]
+	if r.cfg.Telemetry != nil {
+		r.cfg.Telemetry.RecordRoomTickUS(time.Since(t0).Microseconds())
 	}
 }
 
@@ -282,8 +284,10 @@ func (r *Room) finishAndSettle() {
 		TickCount: r.arena.Tick,
 		ServerTS:  time.Now().UnixMilli(),
 	}
-	for _, c := range r.clients {
-		c.TrySend(finalFrame)
+	if raw, err := json.Marshal(finalFrame); err == nil {
+		for _, c := range r.clients {
+			c.TrySendRaw(raw)
+		}
 	}
 	if r.cfg.Dispatcher != nil {
 		r.cfg.Dispatcher.Submit(SettlementRequest{

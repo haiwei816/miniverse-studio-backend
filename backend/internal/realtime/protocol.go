@@ -75,19 +75,22 @@ type ClientFrame struct {
 
 // ServerFrame represents an outbound authoritative message from the Room Actor.
 type ServerFrame struct {
-	Type          string          `json:"type"`
-	RoomID        string          `json:"room_id,omitempty"`
-	MatchID       string          `json:"match_id,omitempty"`
-	PlayerID      string          `json:"player_id,omitempty"`
-	Seq           uint64          `json:"seq,omitempty"`
-	RecoveryMode  string          `json:"recovery_mode,omitempty"`
-	MissedFrames  []TickDeltaView `json:"missed_frames,omitempty"`
-	Players       []PlayerState   `json:"players,omitempty"`
-	Orbs          []OrbState      `json:"orbs,omitempty"`
-	WinnerID      string          `json:"winner_id,omitempty"`
-	StateHash     string          `json:"state_hash,omitempty"`
-	TickCount     int             `json:"tick_count,omitempty"`
-	ServerTS      int64           `json:"server_ts,omitempty"`
-	ClientTS      int64           `json:"client_ts,omitempty"`
-	Error         string          `json:"error,omitempty"`
+	Type         string          `json:"type"`
+	RoomID       string          `json:"room_id,omitempty"`
+	MatchID      string          `json:"match_id,omitempty"`
+	PlayerID     string          `json:"player_id,omitempty"`
+	Seq          uint64          `json:"seq,omitempty"`
+	Keyframe     bool            `json:"keyframe,omitempty"`
+	RecoveryMode string          `json:"recovery_mode,omitempty"`
+	MissedFrames []TickDeltaView `json:"missed_frames,omitempty"`
+	Players      []PlayerState   `json:"players,omitempty"`
+	Orbs         []OrbState      `json:"orbs,omitempty"`
+	OrbsAdded    []OrbState      `json:"orbs_added,omitempty"`
+	OrbsRemoved  []uint32        `json:"orbs_removed,omitempty"`
+	WinnerID     string          `json:"winner_id,omitempty"`
+	StateHash    string          `json:"state_hash,omitempty"`
+	TickCount    int             `json:"tick_count,omitempty"`
+	ServerTS     int64           `json:"server_ts,omitempty"`
+	ClientTS     int64           `json:"client_ts,omitempty"`
+	Error        string          `json:"error,omitempty"`
 }

@@ -510,3 +510,149 @@ func TestCreateRoomIgnoresTamperedRewardsAndQueryTicketOutsideSandbox(t *testing
 	rm.Stop()
 	rm.Wait()
 }
+
+func TestPerConnInputLimiterDisconnectsFlooderWithoutBlockingHealthyPeer(t *testing.T) {
+	tel := telemetry.New()
+	settler := newFakeSettler()
+	svc := New(ServiceConfig{
+		Settler:      settler,
+		Telemetry:    tel,
+		InstanceID:   "rt-flood",
+		TicketSecret: []byte("0123456789abcdef0123456789abcdef"),
+		TickInterval: 20 * time.Millisecond,
+		Sandbox:      true,
+	})
+	defer svc.Close()
+
+	resp, err := svc.matchmaker.CreateRoom(context.Background(), CreateRoomRequest{
+		GameID:    "sky-island",
+		CreatorID: "flooder",
+		Players:   []string{"flooder", "healthy"},
+		MaxTicks:  40,
+		Seed:      1234,
+	})
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	healthyTicket, err := svc.matchmaker.JoinRoom("sky-island", resp.RoomID, "healthy")
+	if err != nil {
+		t.Fatalf("JoinRoom: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/realtime/ws", svc.handleWS)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/realtime/ws"
+
+	cFlood, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cFlood.Close()
+	_ = cFlood.WriteJSON(ClientFrame{Type: "hello", Ticket: resp.Ticket})
+	_ = readServerFrame(t, cFlood)
+
+	cHealthy, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cHealthy.Close()
+	_ = cHealthy.WriteJSON(ClientFrame{Type: "hello", Ticket: healthyTicket.Ticket})
+	_ = readServerFrame(t, cHealthy)
+
+	// Flood 500 rapid input frames on flooder -> rate limiter drops >200 and closes socket.
+	for i := 1; i <= 500; i++ {
+		if err := cFlood.WriteJSON(ClientFrame{Type: "input", Seq: uint64(i), DX: 10, DY: 0}); err != nil {
+			break
+		}
+	}
+	_ = cHealthy.WriteJSON(ClientFrame{Type: "input", Seq: 1, DX: 10, DY: -10})
+
+	// Wait for healthy client to observe movement and flood drop telemetry to increment.
+	deadline := time.Now().Add(2 * time.Second)
+	moved := false
+	for time.Now().Before(deadline) {
+		f := readServerFrame(t, cHealthy)
+		if f.Type == "tick_delta" {
+			for _, p := range f.Players {
+				if p.PlayerID == "healthy" && (p.X != 850 || p.Y != 850) {
+					moved = true
+				}
+			}
+		}
+		if moved && tel.Snapshot(nil, 0, "").RoomInputDrops >= 200 {
+			break
+		}
+	}
+	if !moved {
+		t.Fatal("expected healthy peer input to apply during peer flood")
+	}
+	if drops := tel.Snapshot(nil, 0, "").RoomInputDrops; drops < 200 {
+		t.Fatalf("expected >=200 input drops from flooder, got %d", drops)
+	}
+
+	if rm, ok := svc.registry.GetRoom(resp.RoomID); ok {
+		rm.Stop()
+		rm.Wait()
+	}
+}
+
+func TestArenaIncrementalDeltaFoldingMatchesFullSnapshot(t *testing.T) {
+	a := NewArenaState(202612, []string{"p1", "p2"}, 45)
+	foldedPlayers := make(map[string]PlayerState, len(a.Players))
+	for _, p := range a.Players {
+		foldedPlayers[p.PlayerID] = p
+	}
+	foldedOrbs := make(map[uint32]OrbState)
+
+	for tick := 1; tick <= 45; tick++ {
+		a.QueueInput("p1", PlayerInputCmd{DX: 10, DY: 5, Dash: tick == 1, Seq: uint64(tick)})
+		a.QueueInput("p2", PlayerInputCmd{DX: -10, DY: 0, Seq: uint64(tick)})
+		delta := a.StepTick()
+
+		if tick == 1 || tick%20 == 0 {
+			if !delta.Keyframe {
+				t.Fatalf("tick %d expected Keyframe=true", tick)
+			}
+			clear(foldedPlayers)
+			for _, p := range delta.Players {
+				foldedPlayers[p.PlayerID] = p
+			}
+			clear(foldedOrbs)
+			for _, o := range delta.Orbs {
+				foldedOrbs[o.ID] = o
+			}
+		} else {
+			if delta.Keyframe {
+				t.Fatalf("tick %d expected Keyframe=false", tick)
+			}
+			for _, p := range delta.Players {
+				foldedPlayers[p.PlayerID] = p
+			}
+			// Must apply added before removed so same-tick spawn+pickup doesn't leave ghosts.
+			for _, o := range delta.OrbsAdded {
+				foldedOrbs[o.ID] = o
+			}
+			for _, id := range delta.OrbsRemoved {
+				delete(foldedOrbs, id)
+			}
+		}
+
+		snap := a.DeltaView(uint64(tick))
+		if len(foldedPlayers) != len(snap.Players) || len(foldedOrbs) != len(snap.Orbs) {
+			t.Fatalf("tick %d size mismatch players=%d/%d orbs=%d/%d",
+				tick, len(foldedPlayers), len(snap.Players), len(foldedOrbs), len(snap.Orbs))
+		}
+		for _, wantP := range snap.Players {
+			if gotP := foldedPlayers[wantP.PlayerID]; gotP != wantP {
+				t.Fatalf("tick %d player mismatch got=%+v want=%+v", tick, gotP, wantP)
+			}
+		}
+		for _, wantO := range snap.Orbs {
+			if gotO := foldedOrbs[wantO.ID]; gotO != wantO {
+				t.Fatalf("tick %d orb mismatch got=%+v want=%+v", tick, gotO, wantO)
+			}
+		}
+	}
+}

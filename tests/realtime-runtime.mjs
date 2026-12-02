@@ -108,7 +108,32 @@ try {
   const roomID = mmResps[3].room_id;
 
   // 3. Connect 4 WS peers (player[1] goes through Player Nginx /v1/realtime/ws upgrade proxy) using hello frame.
+  const applyDeltaState = (st, f) => {
+    if (f.keyframe || !st.initialized) {
+      st.initialized = true;
+      if (Array.isArray(f.players)) st.players = structuredClone(f.players);
+      if (Array.isArray(f.orbs)) st.orbs = structuredClone(f.orbs);
+      return;
+    }
+    if (Array.isArray(f.players)) {
+      const byID = new Map(st.players.map((p) => [p.player_id, p]));
+      for (const p of f.players) byID.set(p.player_id, structuredClone(p));
+      st.players = Array.from(byID.values());
+    }
+    if (Array.isArray(f.orbs_added)) {
+      const ids = new Set(st.orbs.map((o) => o.id));
+      for (const o of f.orbs_added) {
+        if (!ids.has(o.id)) { st.orbs.push(structuredClone(o)); ids.add(o.id); }
+      }
+    }
+    if (Array.isArray(f.orbs_removed)) {
+      const rem = new Set(f.orbs_removed);
+      st.orbs = st.orbs.filter((o) => !rem.has(o.id));
+    }
+  };
+
   const conns = [];
+  let p1State = { initialized: false, players: [], orbs: [] };
   for (let i = 0; i < 4; i++) {
     const wsRoot = i === 1 ? playerWSBase : apiWSBase;
     const c = await connectWS(`${wsRoot}/v1/realtime/ws`);
@@ -116,6 +141,7 @@ try {
     const welcome = await c.nextFrame();
     assert.equal(welcome.type, 'welcome');
     assert.equal(welcome.recovery_mode, 'fresh');
+    if (i === 1) applyDeltaState(p1State, { ...welcome, keyframe: true });
     conns.push(c);
   }
 
@@ -123,12 +149,13 @@ try {
   conns[0].ws.send(JSON.stringify({ type: 'input', seq: 1, dx: 500, dy: -500, dash: false }));
   conns[2].ws.send(JSON.stringify({ type: 'input', seq: 1, dx: 5, dy: 5, dash: false }));
 
-  // Read a few ticks on player[1], assert speed-hack clamping, then simulate disconnect & seq reconnect.
+  // Read a few deltas on player[1], fold incremental diffs, assert speed-hack clamping, then simulate disconnect & seq reconnect.
   let lastSeq = 0;
   for (let k = 0; k < 4; k++) {
     const d = await conns[1].readUntil((f) => f.type === 'tick_delta');
     lastSeq = d.seq;
-    const p0 = d.players.find((p) => p.player_id === players[0].player_id);
+    applyDeltaState(p1State, d);
+    const p0 = p1State.players.find((p) => p.player_id === players[0].player_id);
     assert.ok(p0.x <= 190 && p0.y >= 110, `expected clamped speed hack pos, got (${p0.x},${p0.y})`);
   }
   conns[1].ws.close();
@@ -141,9 +168,30 @@ try {
   assert.equal(reWelcome.recovery_mode, 'delta_catchup');
   assert.ok(Array.isArray(reWelcome.missed_frames) && reWelcome.missed_frames.length >= 1);
   assert.equal(reWelcome.missed_frames[0].seq, lastSeq + 1);
+  for (const mf of reWelcome.missed_frames) applyDeltaState(p1State, mf);
   conns[1] = reConn;
 
-  // 4. Wait for authoritative match_over.
+  // 4. Fold remaining deltas on player[1] until match_over and verify folded state equals final snapshot.
+  let p1Over = null;
+  const deadlineOver = Date.now() + 10000;
+  while (Date.now() < deadlineOver) {
+    const f = await conns[1].nextFrame(Math.max(200, deadlineOver - Date.now()));
+    if (f.type === 'tick_delta') {
+      applyDeltaState(p1State, f);
+    } else if (f.type === 'match_over') {
+      p1Over = f;
+      break;
+    }
+  }
+  assert.ok(p1Over, 'expected match_over on reconnected player[1]');
+  for (const want of p1Over.players || []) {
+    const got = p1State.players.find((p) => p.player_id === want.player_id);
+    assert.ok(got, `missing folded player ${want.player_id}`);
+    assert.equal(got.x, want.x);
+    assert.equal(got.y, want.y);
+    assert.equal(got.score, want.score);
+  }
+
   const over = await conns[0].readUntil((f) => f.type === 'match_over', 10000);
   assert.equal(over.match_id, matchID);
   assert.equal(over.tick_count, 45);
