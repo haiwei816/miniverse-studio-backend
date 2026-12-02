@@ -392,7 +392,7 @@ func (s *Service) runAutoSettleCycle(ctx context.Context) {
 		}
 		sCtx, sCancel := context.WithTimeout(ctx, 5*time.Second)
 		err := s.transaction(sCtx, func(tx *sql.Tx) error {
-			return settleBoardTx(sCtx, tx, b.game, b.id, b.season)
+			return settleBoardTx(sCtx, tx, b.game, b.id, b.season, lease.FencingToken())
 		})
 		sCancel()
 		if err == nil {

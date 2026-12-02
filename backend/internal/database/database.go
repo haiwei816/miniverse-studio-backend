@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-const ExpectedSchemaVersion = 28
+const ExpectedSchemaVersion = 29
 
 func Open(dsn string) (*sql.DB, error) {
 	db, err := sql.Open("mysql", dsn)

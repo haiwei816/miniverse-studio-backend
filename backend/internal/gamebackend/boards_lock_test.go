@@ -14,6 +14,7 @@ import (
 
 type boardLockFixture struct {
 	boardQueries []string
+	settleFence  uint64
 }
 
 type boardLockConn struct{ f *boardLockFixture }
@@ -62,8 +63,16 @@ func (c *boardLockConn) QueryContext(_ context.Context, q string, _ []driver.Nam
 		return nil, errors.New("unexpected query: " + q)
 	}
 }
-func (*boardLockConn) ExecContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Result, error) {
+func (c *boardLockConn) ExecContext(_ context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	switch {
+	case strings.HasPrefix(q, "UPDATE boards SET settle_fence=?"):
+		newFence := uint64(args[0].Value.(int64))
+		reqOldLT := uint64(args[4].Value.(int64))
+		if c.f.settleFence >= reqOldLT {
+			return driver.RowsAffected(0), nil
+		}
+		c.f.settleFence = newFence
+		return driver.RowsAffected(1), nil
 	case strings.HasPrefix(q, "INSERT IGNORE INTO score_events("),
 		strings.HasPrefix(q, "INSERT INTO scores("),
 		strings.HasPrefix(q, "UPDATE boards SET frozen=TRUE,settled=TRUE"):
@@ -117,5 +126,32 @@ func TestBoardScoreUsesShareLockWhileSettleUsesUpdateLock(t *testing.T) {
 	}
 	if len(f.boardQueries) != 2 || !strings.Contains(f.boardQueries[1], "FOR UPDATE") {
 		t.Fatalf("settle did not use FOR UPDATE lock: %v", f.boardQueries)
+	}
+}
+
+func TestSettleBoardTxRejectsStaleFencingToken(t *testing.T) {
+	f := &boardLockFixture{}
+	db := sql.OpenDB(f)
+	defer db.Close()
+
+	// Holder with newer fencing token 2 settles first.
+	tx2, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := settleBoardTx(context.Background(), tx2, "sky-island", "weekly", "s1", 2); err != nil {
+		t.Fatalf("settle with fence=2 failed: %v", err)
+	}
+	_ = tx2.Commit()
+
+	// Delayed holder with stale fencing token 1 arrives later and must be rejected.
+	tx1, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = settleBoardTx(context.Background(), tx1, "sky-island", "weekly", "s1", 1)
+	_ = tx1.Rollback()
+	if !errors.Is(err, errStaleFence) {
+		t.Fatalf("expected errStaleFence for stale token 1, got %v", err)
 	}
 }

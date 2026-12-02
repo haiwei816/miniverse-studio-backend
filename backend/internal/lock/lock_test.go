@@ -137,3 +137,26 @@ func TestDistributedLock_FencingTokenMonotonicity(t *testing.T) {
 		t.Fatalf("expected strictly monotonic fencing tokens, got t1=%d t2=%d", t1, t2)
 	}
 }
+
+func TestRedisStoreSlotKeyHashTagsMatch(t *testing.T) {
+	base := "mv:lock:settle:sky-island:weekly:s1"
+	lockKey := slotKey(base)
+	fenceKey := slotKey(base) + ":fence"
+	if lockKey != "{"+base+"}" {
+		t.Fatalf("unexpected slotKey: %q", lockKey)
+	}
+	extractTag := func(k string) string {
+		s := 0
+		for i := 0; i < len(k); i++ {
+			if k[i] == '{' {
+				s = i + 1
+			} else if k[i] == '}' && s > 0 {
+				return k[s:i]
+			}
+		}
+		return ""
+	}
+	if extractTag(lockKey) == "" || extractTag(lockKey) != extractTag(fenceKey) {
+		t.Fatalf("lock key %q and fence key %q must share identical Redis Cluster hash tag", lockKey, fenceKey)
+	}
+}

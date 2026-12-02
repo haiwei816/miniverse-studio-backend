@@ -5,9 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
+	"miniverse/backend/internal/lock"
 	"net/http"
 	"time"
 )
+
+var errStaleFence = bad(409, "stale_settle_fence")
 
 type Board struct {
 	ID     string `json:"id"`
@@ -231,8 +235,13 @@ func (s *Service) boardRoutes(m *http.ServeMux) {
 			return nil, bad(403, "sandbox_only")
 		}
 		id, season := r.PathValue("board"), r.PathValue("season")
+		lease, lErr := lock.Acquire(r.Context(), s.LockStore, fmt.Sprintf("mv:lock:settle:%s:%s:%s", g, id, season), 10*time.Second)
+		if lErr != nil {
+			return nil, bad(409, "settle_lock_busy")
+		}
+		defer func() { _ = lease.Release(context.Background()) }()
 		e = s.transaction(r.Context(), func(tx *sql.Tx) error {
-			return settleBoardTx(r.Context(), tx, g, id, season)
+			return settleBoardTx(r.Context(), tx, g, id, season, lease.FencingToken())
 		})
 		if e == nil {
 			s.invalidateBoardRedis(r.Context(), g, id, season)
@@ -284,7 +293,7 @@ func (s *Service) boardRoutes(m *http.ServeMux) {
 	})
 }
 
-func settleBoardTx(ctx context.Context, tx *sql.Tx, g, id, season string) error {
+func settleBoardTx(ctx context.Context, tx *sql.Tx, g, id, season string, fence uint64) error {
 	var mode, item string
 	var settled bool
 	var amount, end int64
@@ -296,6 +305,17 @@ func settleBoardTx(ctx context.Context, tx *sql.Tx, g, id, season string) error 
 	}
 	if time.Now().Unix() < end {
 		return bad(409, "season_still_open")
+	}
+	if fence > 0 {
+		res, e := tx.ExecContext(ctx, "UPDATE boards SET settle_fence=? WHERE game_id=? AND id=? AND season=? AND settle_fence<?", fence, g, id, season, fence)
+		if e != nil {
+			return e
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return errStaleFence
+		}
+	} else {
+		slog.Warn("settle_board_without_fencing_token", "game_id", g, "board_id", id, "season", season)
 	}
 	a, e := ranks(ctx, tx, g, id, season, mode, 1, 3)
 	if e != nil {

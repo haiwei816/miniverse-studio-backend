@@ -66,12 +66,17 @@ func NewRedisStore(rdb *redis.Client) *RedisStore {
 	return &RedisStore{rdb: rdb}
 }
 
+func slotKey(k string) string {
+	return "{" + k + "}"
+}
+
 func (s *RedisStore) SetNX(ctx context.Context, key, owner string, ttl time.Duration) (bool, error) {
-	return s.rdb.SetNX(ctx, key, owner, ttl).Result()
+	return s.rdb.SetNX(ctx, slotKey(key), owner, ttl).Result()
 }
 
 func (s *RedisStore) AcquireFenced(ctx context.Context, key, owner string, ttl time.Duration) (bool, uint64, error) {
-	res, err := acquireScript.Run(ctx, s.rdb, []string{key, key + ":fence"}, owner, ttl.Milliseconds()).Int64()
+	sk := slotKey(key)
+	res, err := acquireScript.Run(ctx, s.rdb, []string{sk, sk + ":fence"}, owner, ttl.Milliseconds()).Int64()
 	if err != nil {
 		return false, 0, err
 	}
@@ -82,7 +87,7 @@ func (s *RedisStore) AcquireFenced(ctx context.Context, key, owner string, ttl t
 }
 
 func (s *RedisStore) Renew(ctx context.Context, key, owner string, ttl time.Duration) (bool, error) {
-	res, err := renewScript.Run(ctx, s.rdb, []string{key}, owner, ttl.Milliseconds()).Int64()
+	res, err := renewScript.Run(ctx, s.rdb, []string{slotKey(key)}, owner, ttl.Milliseconds()).Int64()
 	if err != nil {
 		return false, err
 	}
@@ -90,7 +95,7 @@ func (s *RedisStore) Renew(ctx context.Context, key, owner string, ttl time.Dura
 }
 
 func (s *RedisStore) Unlock(ctx context.Context, key, owner string) (bool, error) {
-	res, err := unlockScript.Run(ctx, s.rdb, []string{key}, owner).Int64()
+	res, err := unlockScript.Run(ctx, s.rdb, []string{slotKey(key)}, owner).Int64()
 	if err != nil {
 		return false, err
 	}

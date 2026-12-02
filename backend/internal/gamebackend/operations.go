@@ -383,7 +383,7 @@ func (s *Service) operationsRoutes(m *http.ServeMux) {
 						if e := json.Unmarshal(raw, &v); e != nil {
 							return e
 						}
-						if e := settleBoardTx(r.Context(), tx, a.Game, v.Board, v.Season); e != nil {
+						if e := settleBoardTx(r.Context(), tx, a.Game, v.Board, v.Season, 0); e != nil {
 							return e
 						}
 					case "player_ban":
