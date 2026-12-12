@@ -13,11 +13,13 @@ import { AuditView } from "./views/audit.js";
 import { OpsAgentView } from "./views/ops_agent.js";
 import { SystemView } from "./views/system.js";
 import { PublishingView } from "./views/publishing.js";
+import { TelemetryView } from "./views/telemetry.js";
 import { CommandPalette } from "./views/palette.js";
 
 const NAV = [
   { id: "publishing", label: "发行", icon: "operations", title: "游戏发行", sub: "编辑资料、提交审核，将游戏发布到玩家平台" },
   { id: "overview", label: "概览", icon: "overview", title: "概览", sub: "玩家、审批与运行状态的一屏摘要" },
+  { id: "telemetry", label: "数据运营", icon: "overview", title: "数据与轻运营", sub: "Steam P2P 埋点漏斗、退局率、玩家反馈与热配置" },
   { id: "players", label: "玩家", icon: "players", title: "玩家与资产", sub: "搜索玩家，查看存档、库存、邮件与流水" },
   { id: "operations", label: "运营", icon: "operations", title: "运营与审批", sub: "补发、活动配置与公告，双人审批后执行" },
   { id: "audit", label: "审计", icon: "audit", title: "操作审计", sub: "所有管理写操作与异常记录" },
@@ -357,6 +359,7 @@ const app = createApp({
         </article>
         <publishing-view v-else-if="view === 'publishing'" :game="game" :game-name="gameName" :role="role" :username="signedInUser" :tick="tick" @dirty-change="publishingDirty = $event" />
         <overview-view v-else-if="view === 'overview'" :game="game" :role="role" :tick="tick" @navigate="go" />
+        <telemetry-view v-else-if="view === 'telemetry'" :game="game" :game-name="gameName" :role="role" :tick="tick" />
         <players-view v-else-if="view === 'players'" :game="game" :game-name="gameName" :role="role" :tick="tick" :initial-query="playerQuery" :initial-query-seq="playerQuerySeq" @award="openAward" />
         <operations-view v-else-if="view === 'operations'" :game="game" :game-name="gameName" :role="role" :username="signedInUser" :tick="tick" :award-target="awardTarget" />
         <audit-view v-else-if="view === 'audit'" :game="game" :game-name="gameName" :role="role" :tick="tick" />
@@ -403,4 +406,5 @@ app.component("audit-view", AuditView);
 app.component("ops-agent-view", OpsAgentView);
 app.component("system-view", SystemView);
 app.component("publishing-view", PublishingView);
+app.component("telemetry-view", TelemetryView);
 app.mount("#app");

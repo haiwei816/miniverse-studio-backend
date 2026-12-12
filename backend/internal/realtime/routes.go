@@ -389,7 +389,7 @@ func (s *Service) handleQueueStatus(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.matchmaker.QueueStatus(gameID, r.PathValue("queue"), playerID)
+	resp, err := s.matchmaker.QueueStatusContext(r.Context(), gameID, r.PathValue("queue"), playerID)
 	if err != nil {
 		return nil, gamebackend.Bad(404, err.Error())
 	}
@@ -424,7 +424,7 @@ func (s *Service) handleJoinRoom(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.matchmaker.JoinRoom(gameID, r.PathValue("room"), playerID)
+	resp, err := s.matchmaker.JoinRoomContext(r.Context(), gameID, r.PathValue("room"), playerID)
 	if err != nil {
 		return nil, gamebackend.Bad(404, err.Error())
 	}

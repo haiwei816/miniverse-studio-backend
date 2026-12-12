@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"miniverse/backend/internal/gamebackend"
+	"miniverse/backend/internal/gametelemetry"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -85,6 +86,33 @@ func (c *mcpConn) QueryContext(_ context.Context, q string, args []driver.NamedV
 		return &mcpRows{cols: []string{"id", "item", "delta", "balance", "reason", "business_key", "created_at"}}, nil
 	case strings.Contains(q, "FROM gm_requests WHERE game_id=? AND id=?"):
 		return &mcpRows{cols: []string{"creator", "kind", "payload"}}, nil
+	case strings.Contains(q, "SELECT COUNT(*), COUNT(DISTINCT player_id) FROM telemetry_events"):
+		return &mcpRows{cols: []string{"c", "p"}, values: [][]driver.Value{{int64(4), int64(2)}}}, nil
+	case strings.Contains(q, "SELECT event_name, COUNT(*), COUNT(DISTINCT player_id) FROM telemetry_events"):
+		return &mcpRows{
+			cols:   []string{"event_name", "c", "p"},
+			values: [][]driver.Value{{"match_start", int64(2), int64(2)}, {"match_end", int64(2), int64(2)}},
+		}, nil
+	case strings.Contains(q, "SELECT client_version, COUNT(*), COUNT(DISTINCT player_id) FROM telemetry_events"):
+		return &mcpRows{
+			cols:   []string{"client_version", "c", "p"},
+			values: [][]driver.Value{{"0.4.0", int64(4), int64(2)}},
+		}, nil
+	case strings.Contains(q, "GROUP BY match_id"):
+		return &mcpRows{
+			cols: []string{"match_id", "has_start", "has_completed", "has_manual_quit", "has_disconnect"},
+			values: [][]driver.Value{
+				{"m1", int64(1), int64(1), int64(0), int64(0)},
+				{"m2", int64(1), int64(0), int64(1), int64(0)},
+			},
+		}, nil
+	case strings.Contains(q, "FROM player_feedback WHERE"):
+		return &mcpRows{
+			cols: []string{"id", "player_id", "category", "client_version", "scene", "message", "meta_json", "status", "created_at", "updated_at"},
+			values: [][]driver.Value{
+				{"fb-1", "p1", "balance", "0.4.0", "boss_1", "Boss damage too high", []byte(`{"wave":3}`), "open", int64(1700000100), int64(1700000100)},
+			},
+		}, nil
 	default:
 		return nil, errors.New("unexpected query: " + q)
 	}
@@ -251,5 +279,36 @@ func TestMCPRemediationToolsRBACAndValidation(t *testing.T) {
 	drainRec := callMCPHTTP(muxOp, "tok", `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"propose_instance_drain","arguments":{"game_id":"sky-island","instance_id":"rt-api-1","reason":"scheduled drain"}}}`)
 	if drainRec.Code != 200 || !strings.Contains(drainRec.Body.String(), `"requires_human_approval":true`) || fOp.lastCreatedKind != "instance_drain" {
 		t.Fatalf("expected propose_instance_drain to create pending instance_drain, got %s", drainRec.Body.String())
+	}
+}
+
+func TestMCPTelemetryAndFeedbackReadTools(t *testing.T) {
+	f := &mcpFixture{role: "support", allowedGames: map[string]bool{"sky-island": true}}
+	db := sql.OpenDB(f)
+	defer db.Close()
+	gb := gamebackend.New(db, true)
+	ai := New(gb, OpsAgentInitConfig{})
+	ai.Telemetry = gametelemetry.New(gb)
+	mux := http.NewServeMux()
+	ai.mcpRoutes(mux)
+
+	listRec := callMCPHTTP(mux, "tok", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if listRec.Code != 200 || !strings.Contains(listRec.Body.String(), "query_telemetry_summary") || !strings.Contains(listRec.Body.String(), "list_player_feedback") {
+		t.Fatalf("expected new telemetry/feedback MCP tools in tools/list: %d %s", listRec.Code, listRec.Body.String())
+	}
+
+	telRec := callMCPHTTP(mux, "tok", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"query_telemetry_summary","arguments":{"game_id":"sky-island","client_version":"0.4.0"}}}`)
+	if telRec.Code != 200 || !strings.Contains(telRec.Body.String(), `"abandon_rate":0.5`) || !strings.Contains(telRec.Body.String(), `"started_matches":2`) {
+		t.Fatalf("unexpected query_telemetry_summary response: %d %s", telRec.Code, telRec.Body.String())
+	}
+
+	fbRec := callMCPHTTP(mux, "tok", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_player_feedback","arguments":{"game_id":"sky-island","category":"balance"}}}`)
+	if fbRec.Code != 200 || !strings.Contains(fbRec.Body.String(), "Boss damage too high") {
+		t.Fatalf("unexpected list_player_feedback response: %d %s", fbRec.Code, fbRec.Body.String())
+	}
+
+	crossGame := callMCPHTTP(mux, "tok", `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"query_telemetry_summary","arguments":{"game_id":"card-game"}}}`)
+	if !strings.Contains(crossGame.Body.String(), `"isError":true`) || !strings.Contains(crossGame.Body.String(), "game_forbidden") {
+		t.Fatalf("expected game_forbidden on cross-game telemetry query, got %s", crossGame.Body.String())
 	}
 }

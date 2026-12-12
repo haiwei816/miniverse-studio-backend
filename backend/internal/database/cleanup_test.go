@@ -97,3 +97,19 @@ func TestCleanupDistributedAndAIAudits(t *testing.T) {
 		t.Fatalf("unexpected queries: %#v", f.calls)
 	}
 }
+
+func TestCleanupTelemetryEvents(t *testing.T) {
+	f := &cleanupFake{}
+	now := time.Unix(2000000000, 0)
+	cleanupTelemetryEvents(context.Background(), f, now)
+	if len(f.calls) != 2 {
+		t.Fatalf("expected 2 telemetry cleanup calls, got %d", len(f.calls))
+	}
+	wantArgs := []any{now.Add(-telemetryEventsMaxAge).Unix(), cleanupBatch}
+	for i, table := range []string{"telemetry_events", "telemetry_batches"} {
+		wantQuery := "DELETE FROM " + table + " WHERE created_at < ? ORDER BY created_at LIMIT ?"
+		if f.calls[i].query != wantQuery || !reflect.DeepEqual(f.calls[i].args, wantArgs) {
+			t.Fatalf("unexpected cleanup for %s: %#v", table, f.calls[i])
+		}
+	}
+}

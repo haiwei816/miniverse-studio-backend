@@ -264,6 +264,107 @@ func (s *Service) registerReadMCPTools(srv *mcp.Server) {
 	})
 
 	srv.RegisterTool(mcp.ToolSpec{
+		Name:        "query_telemetry_summary",
+		Description: "按游戏、客户端版本与时间窗查询 Steam/SDK 行为埋点汇总、DAU 与对局退局率漏斗（match_start/match_end）。",
+		ReadOnly:    true,
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"game_id"},
+			"properties": map[string]any{
+				"game_id":        map[string]any{"type": "string"},
+				"client_version": map[string]any{"type": "string"},
+				"since":          map[string]any{"type": "integer"},
+				"until":          map[string]any{"type": "integer"},
+			},
+		},
+	}, func(ctx context.Context, args json.RawMessage) (any, error) {
+		gm, ok := mcpGMFromCtx(ctx)
+		if !ok {
+			return nil, gamebackend.Bad(401, "gm_unauthorized")
+		}
+		var b struct {
+			GameID        string `json:"game_id"`
+			ClientVersion string `json:"client_version"`
+			Since         int64  `json:"since"`
+			Until         int64  `json:"until"`
+		}
+		if err := json.Unmarshal(args, &b); err != nil || strings.TrimSpace(b.GameID) == "" {
+			return nil, gamebackend.Bad(400, "invalid_arguments")
+		}
+		if _, err := s.Backend.AuthorizeGMGame(ctx, gm, b.GameID, "read"); err != nil {
+			return nil, err
+		}
+		now := time.Now().Unix()
+		since := b.Since
+		if since <= 0 {
+			since = now - 7*86400
+		}
+		until := b.Until
+		if until <= 0 {
+			until = now + 60
+		}
+		if s.Telemetry == nil {
+			return map[string]any{"enabled": false, "game_id": strings.TrimSpace(b.GameID)}, nil
+		}
+		return s.Telemetry.TelemetryOverview(ctx, strings.TrimSpace(b.GameID), strings.TrimSpace(b.ClientVersion), since, until)
+	})
+
+	srv.RegisterTool(mcp.ToolSpec{
+		Name:        "list_player_feedback",
+		Description: "按游戏、分类（bug/balance/suggestion/other）、状态与客户端版本检索玩家内嵌反馈列表。",
+		ReadOnly:    true,
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"game_id"},
+			"properties": map[string]any{
+				"game_id":        map[string]any{"type": "string"},
+				"category":       map[string]any{"type": "string"},
+				"status":         map[string]any{"type": "string"},
+				"client_version": map[string]any{"type": "string"},
+				"limit":          map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
+			},
+		},
+	}, func(ctx context.Context, args json.RawMessage) (any, error) {
+		gm, ok := mcpGMFromCtx(ctx)
+		if !ok {
+			return nil, gamebackend.Bad(401, "gm_unauthorized")
+		}
+		var b struct {
+			GameID        string `json:"game_id"`
+			Category      string `json:"category"`
+			Status        string `json:"status"`
+			ClientVersion string `json:"client_version"`
+			Limit         int    `json:"limit"`
+		}
+		if err := json.Unmarshal(args, &b); err != nil || strings.TrimSpace(b.GameID) == "" {
+			return nil, gamebackend.Bad(400, "invalid_arguments")
+		}
+		if _, err := s.Backend.AuthorizeGMGame(ctx, gm, b.GameID, "read"); err != nil {
+			return nil, err
+		}
+		limit := b.Limit
+		if limit <= 0 || limit > 100 {
+			limit = 30
+		}
+		if s.Telemetry == nil {
+			return map[string]any{"enabled": false, "game_id": strings.TrimSpace(b.GameID), "items": []any{}, "count": 0}, nil
+		}
+		items, err := s.Telemetry.ListPlayerFeedback(
+			ctx,
+			strings.TrimSpace(b.GameID),
+			strings.TrimSpace(b.Category),
+			strings.TrimSpace(b.Status),
+			strings.TrimSpace(b.ClientVersion),
+			limit,
+			0,
+		)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"game_id": strings.TrimSpace(b.GameID), "items": items, "count": len(items)}, nil
+	})
+
+	srv.RegisterTool(mcp.ToolSpec{
 		Name:        "query_audit_trail",
 		Description: "查询指定游戏的近期 GM 审计日志与审批工单状态。",
 		ReadOnly:    true,

@@ -128,7 +128,7 @@ jobs:
         run: |
           GODOT=/tmp/godot/Godot_v4.5.1-stable_linux.x86_64
           "$GODOT" --headless --path sdk/godot --editor --import --quit
-          for script in test_sdk test_saves test_local_bridge test_mail_inventory test_platform; do
+          for script in test_sdk test_saves test_local_bridge test_mail_inventory test_platform test_telemetry; do
             timeout 120 "$GODOT" --headless --path sdk/godot --script "$script.gd"
           done
       - name: Package the tested container images

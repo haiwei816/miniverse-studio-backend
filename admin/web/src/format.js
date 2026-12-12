@@ -58,6 +58,16 @@ const ERROR_TEXT = {
   invalid_board: "排行榜配置参数无效",
   invalid_ban_expiry: "封禁到期时间必须晚于当前时间",
   ban_not_found: "该玩家当前未被封禁",
+  stat_not_defined: "目标统计指标未定义",
+  stat_out_of_bounds: "统计指标数值超出合理边界",
+  stat_report_too_frequent: "统计上报过于频繁，请稍后再试",
+  feedback_rate_limited: "反馈提交过于频繁，请 10 分钟后再试",
+  real_provider_not_configured: "当前环境尚未配置真实渠道验签凭据",
+  platform_provider_unavailable: "上游平台验签服务暂时不可用，请稍后重试",
+  steam_ownership_required: "该 Steam 账号未拥有此游戏",
+  invalid_live_config: "热配置必须是有效的 JSON 对象",
+  live_config_too_large: "热配置体积超过 64KB 上限",
+  feedback_not_found: "未找到对应的玩家反馈记录",
 };
 
 export function errorText(code) {
@@ -129,6 +139,9 @@ const ACTIONS = {
   ops_agent_config_updated: "更新排障模型配置",
   player_banned: "封禁玩家账号",
   player_unbanned: "解除玩家封禁",
+  stat_def_upsert: "更新统计指标定义",
+  feedback_status_update: "更新反馈处理状态",
+  live_config_update: "发布热配置",
 };
 
 export function actionLabel(action) {

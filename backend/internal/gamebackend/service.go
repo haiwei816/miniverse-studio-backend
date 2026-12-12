@@ -102,6 +102,11 @@ type Service struct {
 	RedisPassword         string
 	RedisDB               int
 	KafkaBrokers          []string
+	SteamWebAPIKey        string
+	SteamAppIDs           map[string]string
+	SteamVerifyOwnership  bool
+	SteamAPIBaseURL       string
+	SteamHTTPClient       *http.Client
 	PersistOpsEvents      bool
 	ConcurrentDiagnostics bool
 	EnforceBans           bool
@@ -234,8 +239,14 @@ func (s *Service) WakeOutbox() {
 func (s *Service) Handle(m *http.ServeMux, path string, f func(*http.Request) (any, error)) {
 	s.handle(m, path, f)
 }
+func (s *Service) HandleRaw(m *http.ServeMux, path string, f func(http.ResponseWriter, *http.Request) (int, error)) {
+	s.handleRawWithTimeout(m, path, 10*time.Second, f)
+}
 func (s *Service) HandleWithTimeout(m *http.ServeMux, path string, timeout time.Duration, f func(*http.Request) (any, error)) {
 	s.handleWithTimeout(m, path, timeout, f)
+}
+func (s *Service) GM(r *http.Request, permission string) (GM, error) {
+	return s.gm(r, permission)
 }
 func (s *Service) GMSession(r *http.Request) (GM, error) { return s.gmSession(r) }
 func (s *Service) AuthorizeGM(r *http.Request, permission string) (GM, error) {
@@ -441,6 +452,21 @@ func (s *Service) handle(m *http.ServeMux, path string, f endpoint) {
 }
 
 func (s *Service) handleWithTimeout(m *http.ServeMux, path string, timeout time.Duration, f endpoint) {
+	s.handleRawWithTimeout(m, path, timeout, func(w http.ResponseWriter, r *http.Request) (int, error) {
+		w.Header().Set("Content-Type", "application/json")
+		v, e := f(r)
+		writeResponseCookies(w, r)
+		if e != nil {
+			return 0, e
+		}
+		if err := json.NewEncoder(w).Encode(v); err != nil {
+			return 0, err
+		}
+		return http.StatusOK, nil
+	})
+}
+
+func (s *Service) handleRawWithTimeout(m *http.ServeMux, path string, timeout time.Duration, f func(http.ResponseWriter, *http.Request) (int, error)) {
 	m.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(r.Context(), timeout)
@@ -449,7 +475,6 @@ func (s *Service) handleWithTimeout(m *http.ServeMux, path string, timeout time.
 		ctx = context.WithValue(ctx, reqMetaKey{}, meta)
 		r = r.WithContext(ctx)
 		host := clientIP(r, s.TrustedProxies)
-		w.Header().Set("Content-Type", "application/json")
 		if !s.allowRequest(host, time.Now()) {
 			elapsed := time.Since(start)
 			if s.Telemetry != nil {
@@ -457,19 +482,19 @@ func (s *Service) handleWithTimeout(m *http.ServeMux, path string, timeout time.
 				s.Telemetry.RecordRequest(path, r.Method, 429, elapsed)
 			}
 			s.recordOpsEvent(r, "rate_limit", 429, "rate_limited", elapsed, meta.playerID, nil)
+			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Retry-After", "60")
 			w.WriteHeader(429)
-			json.NewEncoder(w).Encode(map[string]string{"error": "rate_limited"})
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "rate_limited"})
 			return
 		}
-		v, e := f(r)
+		status, e := f(w, r)
 		elapsed := time.Since(start)
-		writeResponseCookies(w, r)
 		if e != nil {
-			status, code := 500, "internal_error"
+			errStatus, code := 500, "internal_error"
 			var p Problem
 			if errors.As(e, &p) {
-				status, code = p.Status, p.Code
+				errStatus, code = p.Status, p.Code
 			} else {
 				// Do not log raw driver errors: they can contain SQL values or credentials.
 				attrs := []any{"path", r.URL.Path, "error_type", fmt.Sprintf("%T", e)}
@@ -483,23 +508,26 @@ func (s *Service) handleWithTimeout(m *http.ServeMux, path string, timeout time.
 				slog.Error("request_failed", attrs...)
 			}
 			if s.Telemetry != nil {
-				s.Telemetry.RecordRequest(path, r.Method, status, elapsed)
+				s.Telemetry.RecordRequest(path, r.Method, errStatus, elapsed)
 				if code == "auth_rate_limited" {
 					s.Telemetry.RecordAuthRateLimit()
 				}
 			}
-			if status == 409 || status == 422 || status == 429 || status >= 500 {
-				s.recordOpsEvent(r, classifyOpsCategory(status, code), status, code, elapsed, meta.playerID, nil)
+			if errStatus == 409 || errStatus == 422 || errStatus == 429 || errStatus >= 500 {
+				s.recordOpsEvent(r, classifyOpsCategory(errStatus, code), errStatus, code, elapsed, meta.playerID, nil)
 			}
 			s.recordFailure(r, code)
-			w.WriteHeader(status)
-			json.NewEncoder(w).Encode(map[string]string{"error": code})
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(errStatus)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": code})
 			return
 		}
-		if s.Telemetry != nil {
-			s.Telemetry.RecordRequest(path, r.Method, 200, elapsed)
+		if status <= 0 {
+			status = http.StatusOK
 		}
-		json.NewEncoder(w).Encode(v)
+		if s.Telemetry != nil {
+			s.Telemetry.RecordRequest(path, r.Method, status, elapsed)
+		}
 	})
 }
 func (s *Service) playerToken(r *http.Request) (string, error) {

@@ -24,8 +24,8 @@ metadata:
   name: miniverse-api
   namespace: miniverse
 spec:
-  # Keep API at 1 replica while Matchmaker.queues resides in-process; scale miniverse-roomserver below for WS rooms.
-  replicas: 1
+  # Matchmaker queues and room rosters reside in Redis (ZSET + Lua), supporting horizontal API scaling.
+  replicas: 2
   selector:
     matchLabels:
       app: miniverse-api

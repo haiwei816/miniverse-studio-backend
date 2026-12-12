@@ -245,6 +245,36 @@ func TestLoadExtendedDefaultsAndCompanionValidation(t *testing.T) {
 			},
 			ok: true,
 		},
+		{
+			name: "steam app id map valid",
+			env: map[string]string{
+				"APP_ENV":                "production",
+				"REALTIME_TICKET_SECRET": "0123456789abcdef0123456789abcdef",
+				"REALTIME_INTERNAL_SECRET": "internal-secret-16",
+				"STEAM_WEB_API_KEY":      "steam-key",
+				"STEAM_APP_ID_MAP":       "sky-island=480,card-game=12345",
+				"STEAM_VERIFY_OWNERSHIP": "true",
+			},
+			ok: true,
+		},
+		{
+			name: "steam app id map invalid rejected",
+			env: map[string]string{
+				"APP_ENV":          "sandbox",
+				"STEAM_APP_ID_MAP": "sky-island=notanumber",
+			},
+			ok: false,
+		},
+		{
+			name: "steam prod http base url rejected",
+			env: map[string]string{
+				"APP_ENV":                  "production",
+				"REALTIME_TICKET_SECRET":   "0123456789abcdef0123456789abcdef",
+				"REALTIME_INTERNAL_SECRET": "internal-secret-16",
+				"STEAM_API_BASE_URL":       "http://api.steampowered.com",
+			},
+			ok: false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := load(func(k string) (string, bool) { v, ok := tc.env[k]; return v, ok })

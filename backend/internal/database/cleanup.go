@@ -14,8 +14,9 @@ const (
 	opsAgentMaxAge       = 30 * 24 * time.Hour
 	outboxDispatchedAge  = 7 * 24 * time.Hour
 	mqConsumedMaxAge     = 14 * 24 * time.Hour
-	aiGatewayAuditMaxAge = 30 * 24 * time.Hour
-	saveHistoryKeep      = 50
+	aiGatewayAuditMaxAge  = 30 * 24 * time.Hour
+	telemetryEventsMaxAge = 30 * 24 * time.Hour
+	saveHistoryKeep       = 50
 	cleanupBatch         = 1000
 )
 
@@ -149,6 +150,26 @@ func cleanupDistributedAndAIAudits(ctx context.Context, db cleanupExecutor, now 
 	}
 }
 
+// cleanupTelemetryEvents removes raw telemetry events and batch dedupe rows older than 30 days in bounded batches.
+func cleanupTelemetryEvents(ctx context.Context, db cleanupExecutor, now time.Time) {
+	cutoff := now.Add(-telemetryEventsMaxAge).Unix()
+	for _, table := range []string{"telemetry_events", "telemetry_batches"} {
+		if ctx.Err() != nil {
+			return
+		}
+		queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		result, err := db.ExecContext(queryCtx, "DELETE FROM "+table+" WHERE created_at < ? ORDER BY created_at LIMIT ?", cutoff, cleanupBatch)
+		cancel()
+		if err != nil {
+			slog.Error("telemetry_cleanup_failed", "table", table, "error", err)
+			continue
+		}
+		if count, err := result.RowsAffected(); err == nil && count > 0 {
+			slog.Info("telemetry_cleanup", "table", table, "deleted", count)
+		}
+	}
+}
+
 // StartCleanup runs bounded maintenance until its returned stop function is
 // called. The caller must stop it before closing the database.
 func StartCleanup(ctx context.Context, db *sql.DB) func() {
@@ -162,6 +183,7 @@ func StartCleanup(ctx context.Context, db *sql.DB) func() {
 		cleanupOpsAgentHistory(ctx, db, now)
 		cleanupSaveHistory(ctx, db)
 		cleanupDistributedAndAIAudits(ctx, db, now)
+		cleanupTelemetryEvents(ctx, db, now)
 		ticker := time.NewTicker(cleanupInterval)
 		defer ticker.Stop()
 		for {
@@ -174,6 +196,7 @@ func StartCleanup(ctx context.Context, db *sql.DB) func() {
 				cleanupOpsAgentHistory(ctx, db, now)
 				cleanupSaveHistory(ctx, db)
 				cleanupDistributedAndAIAudits(ctx, db, now)
+				cleanupTelemetryEvents(ctx, db, now)
 			}
 		}
 	}()

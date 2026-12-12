@@ -108,6 +108,7 @@ type roomRoster struct {
 // Matchmaker forms 2-4 player matches and issues HMAC-signed RoomTickets for local Room actors.
 type Matchmaker struct {
 	cfg         MatchmakerConfig
+	store       *redisMatchQueueStore
 	mu          sync.Mutex
 	queues      map[string]*queueGroup
 	assignments map[string]assignmentEntry
@@ -118,6 +119,7 @@ type Matchmaker struct {
 func NewMatchmaker(cfg MatchmakerConfig) *Matchmaker {
 	return &Matchmaker{
 		cfg:         cfg,
+		store:       newRedisMatchQueueStore(cfg.Redis),
 		queues:      make(map[string]*queueGroup),
 		assignments: make(map[string]assignmentEntry),
 		rosters:     make(map[string]*roomRoster),
@@ -164,6 +166,42 @@ func (m *Matchmaker) EnqueueMatch(ctx context.Context, req MatchRequest) (MatchT
 	qKey := req.GameID + ":" + req.Mode
 	now := m.now()
 
+	if m.store != nil {
+		outcome, err := m.store.Enqueue(ctx, qKey, req, newID("mq"), now)
+		if err != nil {
+			return MatchTicketResponse{}, err
+		}
+		if !outcome.Matched {
+			if err := m.store.SaveQueuePointer(ctx, outcome.QueueID, req.GameID, req.Mode, outcome.RequiredCount); err != nil {
+				return MatchTicketResponse{}, err
+			}
+			return MatchTicketResponse{
+				Status:        "queued",
+				QueueID:       outcome.QueueID,
+				QueuedCount:   outcome.QueuedCount,
+				RequiredCount: outcome.RequiredCount,
+			}, nil
+		}
+		if outcome.NextQueueID != "" {
+			if err := m.store.SaveQueuePointer(ctx, outcome.NextQueueID, req.GameID, req.Mode, outcome.Req.MinPlayers); err != nil {
+				_ = m.store.Rollback(ctx, qKey, outcome.QueueID, outcome.Req, outcome.Players, now)
+				return MatchTicketResponse{}, err
+			}
+		}
+		tickets, err := m.launchRoom(ctx, outcome.QueueID, outcome.Req, outcome.Players)
+		if err != nil {
+			_ = m.store.Rollback(ctx, qKey, outcome.QueueID, outcome.Req, outcome.Players, now)
+			return MatchTicketResponse{}, err
+		}
+		if err := m.store.SaveAssignment(ctx, qKey, outcome.QueueID, req.GameID, m.now(), tickets); err != nil {
+			return MatchTicketResponse{}, err
+		}
+		if tkt, ok := tickets[req.PlayerID]; ok {
+			return tkt, nil
+		}
+		return m.QueueStatusContext(ctx, req.GameID, outcome.QueueID, req.PlayerID)
+	}
+
 	m.mu.Lock()
 	m.sweepExpiredLocked(now)
 	grp := m.queues[qKey]
@@ -205,6 +243,13 @@ func (m *Matchmaker) EnqueueMatch(ctx context.Context, req MatchRequest) (MatchT
 }
 
 func (m *Matchmaker) QueueStatus(gameID, queueID, playerID string) (MatchTicketResponse, error) {
+	return m.QueueStatusContext(context.Background(), gameID, queueID, playerID)
+}
+
+func (m *Matchmaker) QueueStatusContext(ctx context.Context, gameID, queueID, playerID string) (MatchTicketResponse, error) {
+	if m.store != nil {
+		return m.store.QueueStatus(ctx, gameID, queueID, playerID, m.now())
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sweepExpiredLocked(m.now())
@@ -277,9 +322,19 @@ func (m *Matchmaker) CreateInternalRoom(ctx context.Context, req CreateRoomReque
 }
 
 func (m *Matchmaker) JoinRoom(gameID, roomID, playerID string) (MatchTicketResponse, error) {
+	return m.JoinRoomContext(context.Background(), gameID, roomID, playerID)
+}
+
+func (m *Matchmaker) JoinRoomContext(ctx context.Context, gameID, roomID, playerID string) (MatchTicketResponse, error) {
 	m.mu.Lock()
 	meta, ok := m.rosters[roomID]
 	m.mu.Unlock()
+	if (!ok || meta == nil) && m.store != nil {
+		if remoteMeta, found := m.store.GetRoster(ctx, roomID); found {
+			meta = remoteMeta
+			ok = true
+		}
+	}
 	if !ok || meta.gameID != gameID {
 		return MatchTicketResponse{}, errors.New("room_not_found")
 	}
@@ -362,6 +417,9 @@ func (m *Matchmaker) launchRoomWithIDs(ctx context.Context, queueID, roomID, mat
 			m.mu.Lock()
 			delete(m.rosters, id)
 			m.mu.Unlock()
+			if m.store != nil {
+				m.store.DeleteRoster(id)
+			}
 		},
 	}
 
@@ -377,7 +435,7 @@ func (m *Matchmaker) launchRoomWithIDs(ctx context.Context, queueID, roomID, mat
 		allowed[p] = true
 	}
 	m.mu.Lock()
-	m.rosters[roomID] = &roomRoster{
+	rosterMeta := &roomRoster{
 		gameID:     req.GameID,
 		matchID:    matchID,
 		instanceID: m.cfg.Registry.InstanceID(),
@@ -386,7 +444,11 @@ func (m *Matchmaker) launchRoomWithIDs(ctx context.Context, queueID, roomID, mat
 		seed:       seed,
 		maxTicks:   maxTicks,
 	}
+	m.rosters[roomID] = rosterMeta
 	m.mu.Unlock()
+	if m.store != nil {
+		m.store.SaveRoster(ctx, roomID, rosterMeta)
+	}
 	m.recordRoomRedis(ctx, req.GameID, roomID, matchID, players, m.cfg.Registry.InstanceID())
 
 	out := make(map[string]MatchTicketResponse, len(players))
@@ -440,7 +502,7 @@ func (m *Matchmaker) allocateRemote(ctx context.Context, queueID string, req Mat
 		allowed[p] = true
 	}
 	m.mu.Lock()
-	m.rosters[roomID] = &roomRoster{
+	rosterMeta := &roomRoster{
 		gameID:      req.GameID,
 		matchID:     matchID,
 		instanceID:  target.InstanceID,
@@ -450,7 +512,11 @@ func (m *Matchmaker) allocateRemote(ctx context.Context, queueID string, req Mat
 		seed:        seed,
 		maxTicks:    maxTicks,
 	}
+	m.rosters[roomID] = rosterMeta
 	m.mu.Unlock()
+	if m.store != nil {
+		m.store.SaveRoster(ctx, roomID, rosterMeta)
+	}
 	m.recordRoomRedis(ctx, req.GameID, roomID, matchID, players, target.InstanceID)
 
 	out := make(map[string]MatchTicketResponse, len(players))

@@ -15,6 +15,7 @@ import (
 	"miniverse/backend/internal/aiops"
 	"miniverse/backend/internal/config"
 	"miniverse/backend/internal/gamebackend"
+	"miniverse/backend/internal/gametelemetry"
 	"miniverse/backend/internal/httpserver"
 	"miniverse/backend/internal/realtime"
 )
@@ -49,6 +50,10 @@ func Run(cfg config.Config) error {
 	svc.RedisPassword = cfg.RedisPassword
 	svc.RedisDB = cfg.RedisDB
 	svc.KafkaBrokers = cfg.KafkaBrokers
+	svc.SteamWebAPIKey = cfg.SteamWebAPIKey
+	svc.SteamAppIDs = cfg.SteamAppIDs
+	svc.SteamVerifyOwnership = cfg.SteamVerifyOwnership
+	svc.SteamAPIBaseURL = cfg.SteamAPIBaseURL
 	svc.PersistOpsEvents = true
 	defer svc.Close()
 
@@ -79,9 +84,12 @@ func Run(cfg config.Config) error {
 		Sandbox:        cfg.IsSandbox(),
 	})
 	defer rtSvc.Close()
+	telSvc := gametelemetry.New(svc)
 	aiSvc.Realtime = rtSvc
+	aiSvc.Telemetry = telSvc
 
 	svc.Routes(mux)
+	telSvc.Routes(mux)
 	aiSvc.Routes(mux)
 	rtSvc.MountAPIRoutes(mux)
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {

@@ -40,6 +40,10 @@ type Config struct {
 	RealtimeInternalURL   string
 	RealtimePublicWSURL   string
 	RealtimeAllocation    string
+	SteamWebAPIKey        string
+	SteamAppIDs           map[string]string
+	SteamVerifyOwnership  bool
+	SteamAPIBaseURL       string
 }
 
 func (c Config) IsSandbox() bool {
@@ -164,10 +168,56 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 	if alloc, ok := lookup("REALTIME_ALLOCATION"); ok && strings.TrimSpace(alloc) != "" {
 		cfg.RealtimeAllocation = strings.ToLower(strings.TrimSpace(alloc))
 	}
+	if steamKey, ok := lookup("STEAM_WEB_API_KEY"); ok && strings.TrimSpace(steamKey) != "" {
+		cfg.SteamWebAPIKey = strings.TrimSpace(steamKey)
+	}
+	if appMapRaw, ok := lookup("STEAM_APP_ID_MAP"); ok && strings.TrimSpace(appMapRaw) != "" {
+		appMap, err := parseSteamAppIDMap(appMapRaw)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.SteamAppIDs = appMap
+	}
+	if ownRaw, ok := lookup("STEAM_VERIFY_OWNERSHIP"); ok && strings.TrimSpace(ownRaw) != "" {
+		switch strings.ToLower(strings.TrimSpace(ownRaw)) {
+		case "1", "true", "yes":
+			cfg.SteamVerifyOwnership = true
+		case "0", "false", "no":
+			cfg.SteamVerifyOwnership = false
+		default:
+			return Config{}, errors.New("STEAM_VERIFY_OWNERSHIP must be a boolean")
+		}
+	}
+	cfg.SteamAPIBaseURL = "https://api.steampowered.com"
+	if steamURL, ok := lookup("STEAM_API_BASE_URL"); ok && strings.TrimSpace(steamURL) != "" {
+		cfg.SteamAPIBaseURL = strings.TrimRight(strings.TrimSpace(steamURL), "/")
+	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func parseSteamAppIDMap(raw string) (map[string]string, error) {
+	out := make(map[string]string)
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		parts := strings.SplitN(entry, "=", 2)
+		if len(parts) != 2 {
+			return nil, errors.New("STEAM_APP_ID_MAP entries must be game_id=app_id")
+		}
+		gameID := strings.TrimSpace(parts[0])
+		appID := strings.TrimSpace(parts[1])
+		n, err := strconv.Atoi(appID)
+		if gameID == "" || err != nil || n <= 0 {
+			return nil, errors.New("STEAM_APP_ID_MAP must map non-empty game_id to positive integer app_id")
+		}
+		out[gameID] = strconv.Itoa(n)
+	}
+	return out, nil
 }
 
 func parseSecretKey(raw string) ([]byte, error) {
@@ -250,6 +300,12 @@ func (c Config) Validate() error {
 		u, err := url.Parse(c.RealtimePublicWSURL)
 		if err != nil || u.Host == "" || (u.Scheme != "ws" && u.Scheme != "wss") {
 			return errors.New("REALTIME_PUBLIC_WS_URL must be a ws/wss URL")
+		}
+	}
+	if c.SteamAPIBaseURL != "" {
+		u, err := url.Parse(c.SteamAPIBaseURL)
+		if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "https" && !(c.IsSandbox() && u.Scheme == "http")) {
+			return errors.New("STEAM_API_BASE_URL must be an https URL without userinfo (http allowed only in sandbox)")
 		}
 	}
 	if !c.IsSandbox() {

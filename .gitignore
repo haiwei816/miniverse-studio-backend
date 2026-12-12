@@ -16,3 +16,4 @@ player/web/public/games/witch-cauldron/runtime/
 /docs/verification/*.pprof
 admin/web/src-tauri/target/
 admin/web/src-tauri/gen/
+.vscode/

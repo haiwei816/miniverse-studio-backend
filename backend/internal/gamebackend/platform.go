@@ -2,12 +2,14 @@ package gamebackend
 
 import (
 	"database/sql"
+	"errors"
 	"miniverse/backend/internal/platformauth"
 	"net/http"
+	"strings"
 	"time"
 )
 
-func (s *Service) adapter(channel string) (platformauth.Sandbox, error) {
+func (s *Service) sandboxAdapter(channel string) (platformauth.Sandbox, error) {
 	if channel != "steam" && channel != "taptap" {
 		return platformauth.Sandbox{}, bad(400, "unknown_channel")
 	}
@@ -17,6 +19,48 @@ func (s *Service) adapter(channel string) (platformauth.Sandbox, error) {
 	}
 	return platformauth.Sandbox{Channel: channel, Key: []byte(key), Enabled: s.Sandbox}, nil
 }
+
+func (s *Service) adapter(channel string) (platformauth.PlatformAuth, string, error) {
+	if channel != "steam" && channel != "taptap" {
+		return nil, "", bad(400, "unknown_channel")
+	}
+	if s.Sandbox {
+		a, err := s.sandboxAdapter(channel)
+		return a, "sandbox", err
+	}
+	if channel == "steam" && strings.TrimSpace(s.SteamWebAPIKey) != "" {
+		return platformauth.Steam{
+			WebAPIKey:       s.SteamWebAPIKey,
+			AppIDs:          s.SteamAppIDs,
+			VerifyOwnership: s.SteamVerifyOwnership,
+			BaseURL:         s.SteamAPIBaseURL,
+			Client:          s.SteamHTTPClient,
+		}, "steam", nil
+	}
+	return nil, "", bad(503, "real_provider_not_configured")
+}
+
+func (s *Service) verifyPlatformProof(r *http.Request, channel, game, ticket string) (platformauth.Identity, string, error) {
+	a, adapterName, err := s.adapter(channel)
+	if err != nil {
+		return platformauth.Identity{}, "", err
+	}
+	v, err := a.Verify(r.Context(), game, ticket)
+	if err != nil {
+		if errors.Is(err, platformauth.ErrProviderNotConfigured) {
+			return platformauth.Identity{}, "", bad(503, "real_provider_not_configured")
+		}
+		if errors.Is(err, platformauth.ErrProviderUnavailable) {
+			return platformauth.Identity{}, "", bad(502, "platform_provider_unavailable")
+		}
+		if errors.Is(err, platformauth.ErrOwnershipRequired) {
+			return platformauth.Identity{}, "", bad(403, "steam_ownership_required")
+		}
+		return platformauth.Identity{}, "", bad(401, "invalid_platform_proof")
+	}
+	return v, adapterName, nil
+}
+
 func (s *Service) platformRoutes(m *http.ServeMux) {
 	s.handle(m, "POST /v1/sandbox/tickets/{channel}", func(r *http.Request) (any, error) {
 		if !s.Sandbox {
@@ -32,7 +76,7 @@ func (s *Service) platformRoutes(m *http.ServeMux) {
 		if e := decode(r, &b); e != nil {
 			return nil, e
 		}
-		a, e := s.adapter(r.PathValue("channel"))
+		a, e := s.sandboxAdapter(r.PathValue("channel"))
 		if e != nil {
 			return nil, e
 		}
@@ -49,16 +93,9 @@ func (s *Service) platformRoutes(m *http.ServeMux) {
 			if e := decode(r, &b); e != nil {
 				return nil, e
 			}
-			a, e := s.adapter(r.PathValue("channel"))
+			v, adapterName, e := s.verifyPlatformProof(r, r.PathValue("channel"), b.Game, b.Ticket)
 			if e != nil {
 				return nil, e
-			}
-			if !s.Sandbox {
-				return nil, bad(503, "real_provider_not_configured")
-			}
-			v, e := a.Verify(r.Context(), b.Game, b.Ticket)
-			if e != nil {
-				return nil, bad(401, "invalid_platform_proof")
 			}
 			var active bool
 			if e = s.DB.QueryRowContext(r.Context(), "SELECT active FROM games WHERE id=?", b.Game).Scan(&active); e != nil || !active {
@@ -108,7 +145,11 @@ func (s *Service) platformRoutes(m *http.ServeMux) {
 				_, e = tx.ExecContext(r.Context(), "INSERT INTO sessions(token_hash,player_id,expires_at) VALUES(?,?,?)", s.sessionHash(token), player, time.Now().Add(time.Hour).Unix())
 				return e
 			})
-			return map[string]any{"player_id": player, "access_token": token, "adapter": "sandbox", "real_platform": "unverified"}, e
+			realPlatform := "unverified"
+			if adapterName != "sandbox" {
+				realPlatform = "verified"
+			}
+			return map[string]any{"player_id": player, "access_token": token, "adapter": adapterName, "real_platform": realPlatform}, e
 		})
 	}
 	s.handle(m, "POST /v1/platform/{channel}/unbind", func(r *http.Request) (any, error) {
@@ -123,16 +164,9 @@ func (s *Service) platformRoutes(m *http.ServeMux) {
 		if e = decode(r, &b); e != nil {
 			return nil, e
 		}
-		a, e := s.adapter(r.PathValue("channel"))
+		v, _, e := s.verifyPlatformProof(r, r.PathValue("channel"), b.Game, b.Ticket)
 		if e != nil {
 			return nil, e
-		}
-		if !s.Sandbox {
-			return nil, bad(503, "real_provider_not_configured")
-		}
-		v, e := a.Verify(r.Context(), b.Game, b.Ticket)
-		if e != nil {
-			return nil, bad(401, "invalid_platform_proof")
 		}
 		e = s.transaction(r.Context(), func(tx *sql.Tx) error {
 			var account string

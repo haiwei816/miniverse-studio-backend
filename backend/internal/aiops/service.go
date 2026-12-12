@@ -51,6 +51,12 @@ type RealtimePort interface {
 	RequestInstanceDrain(ctx context.Context, instanceID, reason string) error
 }
 
+// TelemetryPort connects AI Ops to the Steam P2P telemetry & feedback subsystem when mounted.
+type TelemetryPort interface {
+	TelemetryOverview(ctx context.Context, gameID, clientVersion string, since, until int64) (map[string]any, error)
+	ListPlayerFeedback(ctx context.Context, gameID, category, status, clientVersion string, limit, offset int) ([]map[string]any, error)
+}
+
 type OpsAgentInitConfig struct {
 	Protocol  string
 	URL       string
@@ -63,6 +69,7 @@ type OpsAgentInitConfig struct {
 type Service struct {
 	Backend           BackendPort
 	Realtime          RealtimePort
+	Telemetry         TelemetryPort
 	OpsAgentSecretKey []byte
 
 	opsMu       sync.RWMutex
