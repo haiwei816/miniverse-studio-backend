@@ -470,6 +470,9 @@ func (r *Recorder) RecentEvents(gameID, playerID, requestID, errorCode string, l
 
 // Snapshot builds a point-in-time summary combining ring samples, counters, and DB pool stats.
 func (r *Recorder) Snapshot(db *sql.DB, schemaVersion int, ruleCoreAddr string) Snapshot {
+	if r == nil {
+		return Snapshot{SchemaVersion: schemaVersion, RuleCoreAddr: ruleCoreAddr}
+	}
 	now := r.now()
 	nowUnix := now.Unix()
 	cutoff := nowUnix - windowSeconds

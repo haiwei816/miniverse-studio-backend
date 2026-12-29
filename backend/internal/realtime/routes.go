@@ -326,6 +326,8 @@ func (s *Service) MountAPIRoutes(m *http.ServeMux) {
 	gb.Handle(m, "GET /gm/games/{game}/realtime/overview", s.handleGMOverview)
 	gb.Handle(m, "POST /gm/games/{game}/realtime/resume", s.handleGMResume)
 	m.HandleFunc("GET /v1/realtime/ws", s.handleWS)
+	m.HandleFunc("GET /internal/realtime/rooms/{room}", s.handleRoomServerInspectRoom)
+	m.HandleFunc("DELETE /internal/realtime/rooms/{room}", s.handleRoomServerDeleteRoom)
 	m.HandleFunc("POST /internal/realtime/settle", s.handleInternalSettle)
 	m.HandleFunc("POST /internal/realtime/drain", s.handleInternalDrain)
 	m.HandleFunc("POST /internal/realtime/resume", s.handleInternalResume)
@@ -350,6 +352,8 @@ func (s *Service) MountRoomServerRoutes(m *http.ServeMux) {
 		writeJSON(w, code, map[string]any{"state": string(st), "rooms": s.registry.ActiveRoomCount()})
 	})
 	m.HandleFunc("POST /internal/realtime/rooms", s.handleRoomServerCreate)
+	m.HandleFunc("GET /internal/realtime/rooms/{room}", s.handleRoomServerInspectRoom)
+	m.HandleFunc("DELETE /internal/realtime/rooms/{room}", s.handleRoomServerDeleteRoom)
 	m.HandleFunc("POST /internal/realtime/drain", s.handleInternalDrain)
 	m.HandleFunc("POST /internal/realtime/resume", s.handleInternalResume)
 	m.HandleFunc("GET /internal/realtime/overview", func(w http.ResponseWriter, r *http.Request) {
@@ -359,6 +363,40 @@ func (s *Service) MountRoomServerRoutes(m *http.ServeMux) {
 		}
 		writeJSON(w, http.StatusOK, s.registry.Snapshot(r.Context(), r.URL.Query().Get("game_id")))
 	})
+}
+
+func classifyRealtimeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, ErrUnsupportedRoomMode):
+		return gamebackend.Bad(400, "unsupported_room_mode")
+	case errors.Is(err, ErrEmptyRoomRoster):
+		return gamebackend.Bad(400, "empty_room_roster")
+	case errors.Is(err, ErrRoomFull):
+		return gamebackend.Bad(409, "room_full")
+	case errors.Is(err, ErrDuplicateRoomID):
+		return gamebackend.Bad(409, "duplicate_room_id")
+	case errors.Is(err, ErrRoomNotFound):
+		return gamebackend.Bad(404, "room_not_found")
+	case errors.Is(err, ErrRoomClosed):
+		return gamebackend.Bad(404, "room_closed")
+	case errors.Is(err, ErrPlayerNotInRoster):
+		return gamebackend.Bad(404, "player_not_in_room_roster")
+	case errors.Is(err, ErrQueueNotFound):
+		return gamebackend.Bad(404, "queue_not_found")
+	case errors.Is(err, ErrPlayerNotInQueue):
+		return gamebackend.Bad(404, "player_not_in_queue")
+	case errors.Is(err, ErrPlayerNotInMatch):
+		return gamebackend.Bad(404, "player_not_in_match")
+	case errors.Is(err, ErrInstanceDraining):
+		return gamebackend.Bad(503, "realtime_instance_draining")
+	case errors.Is(err, ErrNoRemoteRoomServer):
+		return gamebackend.Bad(503, "no_available_roomserver")
+	default:
+		return err
+	}
 }
 
 func (s *Service) handleMatchmake(r *http.Request) (any, error) {
@@ -375,13 +413,7 @@ func (s *Service) handleMatchmake(r *http.Request) (any, error) {
 	req.GameID = gameID
 	req.PlayerID = playerID
 	resp, err := s.matchmaker.EnqueueMatch(r.Context(), req)
-	if errors.Is(err, ErrInstanceDraining) {
-		return nil, gamebackend.Bad(503, "realtime_instance_draining")
-	}
-	if errors.Is(err, ErrNoRemoteRoomServer) {
-		return nil, gamebackend.Bad(503, "no_available_roomserver")
-	}
-	return resp, err
+	return resp, classifyRealtimeError(err)
 }
 
 func (s *Service) handleQueueStatus(r *http.Request) (any, error) {
@@ -390,10 +422,7 @@ func (s *Service) handleQueueStatus(r *http.Request) (any, error) {
 		return nil, err
 	}
 	resp, err := s.matchmaker.QueueStatusContext(r.Context(), gameID, r.PathValue("queue"), playerID)
-	if err != nil {
-		return nil, gamebackend.Bad(404, err.Error())
-	}
-	return resp, nil
+	return resp, classifyRealtimeError(err)
 }
 
 func (s *Service) handleCreateRoom(r *http.Request) (any, error) {
@@ -410,13 +439,7 @@ func (s *Service) handleCreateRoom(r *http.Request) (any, error) {
 	req.GameID = gameID
 	req.CreatorID = playerID
 	resp, err := s.matchmaker.CreateRoom(r.Context(), req)
-	if errors.Is(err, ErrInstanceDraining) {
-		return nil, gamebackend.Bad(503, "realtime_instance_draining")
-	}
-	if errors.Is(err, ErrNoRemoteRoomServer) {
-		return nil, gamebackend.Bad(503, "no_available_roomserver")
-	}
-	return resp, err
+	return resp, classifyRealtimeError(err)
 }
 
 func (s *Service) handleJoinRoom(r *http.Request) (any, error) {
@@ -425,10 +448,7 @@ func (s *Service) handleJoinRoom(r *http.Request) (any, error) {
 		return nil, err
 	}
 	resp, err := s.matchmaker.JoinRoomContext(r.Context(), gameID, r.PathValue("room"), playerID)
-	if err != nil {
-		return nil, gamebackend.Bad(404, err.Error())
-	}
-	return resp, nil
+	return resp, classifyRealtimeError(err)
 }
 
 func (s *Service) handleGMOverview(r *http.Request) (any, error) {
@@ -492,13 +512,52 @@ func (s *Service) handleRoomServerCreate(w http.ResponseWriter, r *http.Request)
 	resp, err := s.matchmaker.CreateInternalRoom(r.Context(), req)
 	if err != nil {
 		code := http.StatusInternalServerError
-		if errors.Is(err, ErrInstanceDraining) {
+		errCode := "internal_room_create_failed"
+		switch {
+		case errors.Is(err, ErrUnsupportedRoomMode):
+			code = http.StatusBadRequest
+			errCode = "unsupported_room_mode"
+		case errors.Is(err, ErrEmptyRoomRoster):
+			code = http.StatusBadRequest
+			errCode = "empty_room_roster"
+		case errors.Is(err, ErrDuplicateRoomID):
+			code = http.StatusConflict
+			errCode = "duplicate_room_id"
+		case errors.Is(err, ErrInstanceDraining):
 			code = http.StatusServiceUnavailable
+			errCode = "instance_draining"
 		}
-		writeJSON(w, code, map[string]string{"error": err.Error()})
+		writeJSON(w, code, map[string]string{"error": errCode})
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Service) handleRoomServerInspectRoom(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeInternal(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized_internal"})
+		return
+	}
+	roomID := strings.TrimSpace(r.PathValue("room"))
+	gameID := strings.TrimSpace(r.URL.Query().Get("game_id"))
+	rm, ok := s.registry.GetRoom(roomID)
+	if !ok || (gameID != "" && rm.cfg.GameID != gameID) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "room_not_found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, rm.StatusSnapshot())
+}
+
+func (s *Service) handleRoomServerDeleteRoom(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeInternal(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized_internal"})
+		return
+	}
+	roomID := strings.TrimSpace(r.PathValue("room"))
+	if rm, ok := s.registry.GetRoom(roomID); ok {
+		rm.Stop()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "stopped", "room_id": roomID})
 }
 
 func (s *Service) handleInternalSettle(w http.ResponseWriter, r *http.Request) {
@@ -600,17 +659,19 @@ func (s *Service) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var conn *ClientConn
-	conn = NewClientConn(
+	conn := NewClientConnWithRole(
 		tkt.PlayerID,
+		tkt.Role,
 		ws,
 		s.cfg.Telemetry,
-		func(frame ClientFrame) { rm.EnqueueInput(tkt.PlayerID, frame) },
+		func(frame ClientFrame) { rm.EnqueueInputWithRole(tkt.PlayerID, tkt.Role, frame) },
 		func(c *ClientConn) { rm.Detach(c) },
 	)
 	if err := rm.Attach(conn, lastSeq); err != nil {
 		conn.Close("attach_failed")
+		return
 	}
+	conn.Start()
 }
 
 func readHelloFrame(ws *websocket.Conn) (string, uint64, error) {

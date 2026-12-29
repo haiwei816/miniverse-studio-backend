@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"miniverse/backend/internal/gamebackend"
 	"strings"
@@ -40,7 +41,10 @@ func (s *Service) AnalyzeAnomalyCohort(ctx context.Context, gm gamebackend.GM, r
 	members := make([]CohortMember, 0, len(candidates))
 	var t1, t2, t3 int
 	for _, pid := range candidates {
-		m := classifyCohortPlayer(ctx, db, gm.Game, pid, itemID, winStart, winEnd)
+		m, err := classifyCohortPlayer(ctx, db, gm.Game, pid, itemID, winStart, winEnd)
+		if err != nil {
+			return CohortReport{}, err
+		}
 		switch m.Tier {
 		case 1:
 			t1++
@@ -117,22 +121,55 @@ func (s *Service) discoverCohortCandidates(ctx context.Context, gameID, itemID s
 	return "ledger_scan", candidates, nil
 }
 
-func classifyCohortPlayer(ctx context.Context, db *sql.DB, gameID, pid, itemID string, winStart, winEnd int64) CohortMember {
+func classifyCohortPlayer(ctx context.Context, db *sql.DB, gameID, pid, itemID string, winStart, winEnd int64) (CohortMember, error) {
 	var granted, consumed, curBal int64
 	var unclaimedMails, scoreCount int
 
-	if itemID != "" {
-		_ = db.QueryRowContext(ctx, "SELECT COALESCE(SUM(amount),0) FROM grants WHERE game_id=? AND player_id=? AND item=? AND created_at>=? AND created_at<=?", gameID, pid, itemID, winStart, winEnd).Scan(&granted)
-		_ = db.QueryRowContext(ctx, "SELECT COALESCE(SUM(-delta),0) FROM inventory_ledger WHERE game_id=? AND player_id=? AND item=? AND delta<0 AND created_at>=? AND created_at<=?", gameID, pid, itemID, winStart, winEnd).Scan(&consumed)
-		_ = db.QueryRowContext(ctx, "SELECT COALESCE(amount,0) FROM inventory WHERE game_id=? AND player_id=? AND item=?", gameID, pid, itemID).Scan(&curBal)
-		_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM mail m JOIN grants g ON g.id=m.grant_id LEFT JOIN mail_states st ON st.mail_id=m.id WHERE m.game_id=? AND m.player_id=? AND g.item=? AND m.claimed=FALSE AND COALESCE(st.deleted_at,0)=0", gameID, pid, itemID).Scan(&unclaimedMails)
-	} else {
-		_ = db.QueryRowContext(ctx, "SELECT COALESCE(SUM(amount),0) FROM grants WHERE game_id=? AND player_id=? AND created_at>=? AND created_at<=?", gameID, pid, winStart, winEnd).Scan(&granted)
-		_ = db.QueryRowContext(ctx, "SELECT COALESCE(SUM(-delta),0) FROM inventory_ledger WHERE game_id=? AND player_id=? AND delta<0 AND created_at>=? AND created_at<=?", gameID, pid, winStart, winEnd).Scan(&consumed)
-		_ = db.QueryRowContext(ctx, "SELECT COALESCE(SUM(amount),0) FROM inventory WHERE game_id=? AND player_id=?", gameID, pid).Scan(&curBal)
-		_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM mail m LEFT JOIN mail_states st ON st.mail_id=m.id WHERE m.game_id=? AND m.player_id=? AND m.claimed=FALSE AND COALESCE(st.deleted_at,0)=0", gameID, pid).Scan(&unclaimedMails)
+	scanInt64 := func(query string, dst *int64, args ...any) error {
+		err := db.QueryRowContext(ctx, query, args...).Scan(dst)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		return nil
 	}
-	_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM scores WHERE game_id=? AND player_id=? AND reached_at>=?", gameID, pid, winStart).Scan(&scoreCount)
+	scanInt := func(query string, dst *int, args ...any) error {
+		err := db.QueryRowContext(ctx, query, args...).Scan(dst)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		return nil
+	}
+
+	if itemID != "" {
+		if err := scanInt64("SELECT COALESCE(SUM(amount),0) FROM grants WHERE game_id=? AND player_id=? AND item=? AND created_at>=? AND created_at<=?", &granted, gameID, pid, itemID, winStart, winEnd); err != nil {
+			return CohortMember{}, err
+		}
+		if err := scanInt64("SELECT COALESCE(SUM(-delta),0) FROM inventory_ledger WHERE game_id=? AND player_id=? AND item=? AND delta<0 AND created_at>=? AND created_at<=?", &consumed, gameID, pid, itemID, winStart, winEnd); err != nil {
+			return CohortMember{}, err
+		}
+		if err := scanInt64("SELECT COALESCE(amount,0) FROM inventory WHERE game_id=? AND player_id=? AND item=?", &curBal, gameID, pid, itemID); err != nil {
+			return CohortMember{}, err
+		}
+		if err := scanInt("SELECT COUNT(*) FROM mail m JOIN grants g ON g.id=m.grant_id LEFT JOIN mail_states st ON st.mail_id=m.id WHERE m.game_id=? AND m.player_id=? AND g.item=? AND m.claimed=FALSE AND COALESCE(st.deleted_at,0)=0", &unclaimedMails, gameID, pid, itemID); err != nil {
+			return CohortMember{}, err
+		}
+	} else {
+		if err := scanInt64("SELECT COALESCE(SUM(amount),0) FROM grants WHERE game_id=? AND player_id=? AND created_at>=? AND created_at<=?", &granted, gameID, pid, winStart, winEnd); err != nil {
+			return CohortMember{}, err
+		}
+		if err := scanInt64("SELECT COALESCE(SUM(-delta),0) FROM inventory_ledger WHERE game_id=? AND player_id=? AND delta<0 AND created_at>=? AND created_at<=?", &consumed, gameID, pid, winStart, winEnd); err != nil {
+			return CohortMember{}, err
+		}
+		if err := scanInt64("SELECT COALESCE(SUM(amount),0) FROM inventory WHERE game_id=? AND player_id=?", &curBal, gameID, pid); err != nil {
+			return CohortMember{}, err
+		}
+		if err := scanInt("SELECT COUNT(*) FROM mail m LEFT JOIN mail_states st ON st.mail_id=m.id WHERE m.game_id=? AND m.player_id=? AND m.claimed=FALSE AND COALESCE(st.deleted_at,0)=0", &unclaimedMails, gameID, pid); err != nil {
+			return CohortMember{}, err
+		}
+	}
+	if err := scanInt("SELECT COUNT(*) FROM scores WHERE game_id=? AND player_id=? AND reached_at>=?", &scoreCount, gameID, pid, winStart); err != nil {
+		return CohortMember{}, err
+	}
 
 	hasSpillover := scoreCount > 0
 	tier, label, route := ClassifyCohortMember(hasSpillover, consumed > 0)
@@ -153,7 +190,7 @@ func classifyCohortPlayer(ctx context.Context, db *sql.DB, gameID, pid, itemID s
 		PlayerID: pid, Tier: tier, TierLabel: label, GrantedAmount: granted,
 		ConsumedAmount: consumed, CurrentBalance: curBal, UnclaimedMails: unclaimedMails,
 		HasSpillover: hasSpillover, Evidence: ev, RecommendedRoute: route,
-	}
+	}, nil
 }
 
 func buildCohortRecommendations(t1, t2, t3 int) []string {

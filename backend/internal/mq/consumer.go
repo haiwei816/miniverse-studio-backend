@@ -3,7 +3,6 @@ package mq
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -11,27 +10,35 @@ import (
 	"github.com/segmentio/kafka-go"
 )
 
-// ProcessIdempotent executes handler at most once per (consumerGroup, eventID) using mq_consumed_events.
+// ProcessIdempotent executes handler at most once per (consumerGroup, eventID) using an atomic claim on mq_consumed_events.
 func ProcessIdempotent(ctx context.Context, db *sql.DB, consumerGroup, eventID, topic string, fn func() error) (bool, error) {
 	if db == nil {
 		return true, fn()
 	}
-	var existing int
-	err := db.QueryRowContext(ctx, "SELECT 1 FROM mq_consumed_events WHERE consumer_group=? AND event_id=?", consumerGroup, eventID).Scan(&existing)
-	if err == nil {
-		return false, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return false, err
-	}
-	if err := fn(); err != nil {
-		return false, err
-	}
-	_, err = db.ExecContext(ctx,
+	res, err := db.ExecContext(ctx,
 		"INSERT IGNORE INTO mq_consumed_events(consumer_group,event_id,topic,consumed_at) VALUES(?,?,?,?)",
 		consumerGroup, eventID, topic, time.Now().Unix(),
 	)
-	return true, err
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if affected == 0 {
+		return false, nil
+	}
+	if fnErr := fn(); fnErr != nil {
+		rCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, _ = db.ExecContext(rCtx,
+			"DELETE FROM mq_consumed_events WHERE consumer_group=? AND event_id=?",
+			consumerGroup, eventID,
+		)
+		cancel()
+		return false, fnErr
+	}
+	return true, nil
 }
 
 // KafkaConsumerGroup runs a kafka.Reader consumer group with retry + DLQ fallback.
@@ -55,7 +62,7 @@ func StartKafkaConsumerGroup(ctx context.Context, brokers []string, group, topic
 		Topic:          topic,
 		MinBytes:       1,
 		MaxBytes:       1 << 20,
-		CommitInterval: time.Second,
+		CommitInterval: 0,
 		StartOffset:    kafka.FirstOffset,
 	})
 	cCtx, cancel := context.WithCancel(ctx)
@@ -101,14 +108,41 @@ func (c *KafkaConsumerGroup) run(ctx context.Context) {
 			}
 			continue
 		}
-		c.processKafkaMessage(ctx, m)
-		if err := c.reader.CommitMessages(ctx, m); err != nil && ctx.Err() == nil {
-			slog.Warn("kafka_commit_failed", "topic", c.topic, "error", err)
+		if c.deliverUntilHandled(ctx, m, 250*time.Millisecond) {
+			if err := c.reader.CommitMessages(ctx, m); err != nil && ctx.Err() == nil {
+				slog.Warn("kafka_commit_failed", "topic", c.topic, "error", err)
+			}
 		}
 	}
 }
 
-func (c *KafkaConsumerGroup) processKafkaMessage(ctx context.Context, m kafka.Message) {
+func (c *KafkaConsumerGroup) deliverUntilHandled(ctx context.Context, m kafka.Message, baseBackoff time.Duration) bool {
+	if baseBackoff <= 0 {
+		baseBackoff = 250 * time.Millisecond
+	}
+	backoff := baseBackoff
+	for {
+		if c.processKafkaMessage(ctx, m) {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(backoff):
+		}
+		if backoff < 5*time.Second {
+			backoff *= 2
+			if backoff > 5*time.Second {
+				backoff = 5 * time.Second
+			}
+		}
+	}
+}
+
+func (c *KafkaConsumerGroup) processKafkaMessage(ctx context.Context, m kafka.Message) bool {
 	eventID := string(m.Key)
 	for _, h := range m.Headers {
 		if h.Key == "event_id" && len(h.Value) > 0 {
@@ -128,26 +162,32 @@ func (c *KafkaConsumerGroup) processKafkaMessage(ctx context.Context, m kafka.Me
 			return c.handler(ctx, msg)
 		})
 		if procErr == nil {
-			break
+			return true
 		}
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-time.After(time.Duration(100*(1<<attempt)) * time.Millisecond):
 		}
 	}
 	if procErr != nil && c.dlq != nil {
 		dlqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_ = c.dlq.Publish(dlqCtx, Message{
+		dlqErr := c.dlq.Publish(dlqCtx, Message{
 			EventID: eventID,
 			Topic:   c.topic + ".dlq",
 			Key:     string(m.Key),
 			Payload: m.Value,
 		})
 		cancel()
+		if dlqErr != nil {
+			slog.Error("kafka_consumer_dlq_publish_failed", "topic", c.topic, "event_id", eventID, "error", dlqErr)
+			return false
+		}
 		if c.stats != nil {
 			c.stats.RecordOutboxDLQ()
 		}
 		slog.Error("kafka_consumer_routed_to_dlq", "topic", c.topic, "event_id", eventID, "error", procErr)
+		return true
 	}
+	return false
 }

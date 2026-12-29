@@ -50,10 +50,12 @@ func IsPermanentSettleError(err error) bool {
 
 // SettlementRequest holds the deterministic summary produced when a Room Actor finishes.
 type SettlementRequest struct {
+	Mode             string         `json:"mode,omitempty"`
 	MatchID          string         `json:"match_id"`
 	GameID           string         `json:"game_id"`
 	RoomID           string         `json:"room_id"`
 	InstanceID       string         `json:"instance_id"`
+	Roster           []string       `json:"roster,omitempty"`
 	BoardID          string         `json:"board_id,omitempty"`
 	Season           string         `json:"season,omitempty"`
 	RewardItem       string         `json:"reward_item,omitempty"`
@@ -142,10 +144,12 @@ func buildSettlementPayload(req SettlementRequest) gamebackend.RealtimeMatchSett
 		})
 	}
 	return gamebackend.RealtimeMatchSettlement{
+		Mode:            req.Mode,
 		MatchID:         req.MatchID,
 		GameID:          req.GameID,
 		RoomID:          req.RoomID,
 		InstanceID:      req.InstanceID,
+		Roster:          append([]string(nil), req.Roster...),
 		BoardID:         req.BoardID,
 		Season:          req.Season,
 		Seed:            int64(req.Seed),

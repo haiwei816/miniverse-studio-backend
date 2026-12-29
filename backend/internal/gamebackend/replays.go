@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/go-sql-driver/mysql"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
@@ -193,9 +194,13 @@ func (s *Service) replayRoutes(m *http.ServeMux) {
 			trust = "server_seeded_replay"
 		}
 		var boardScoreUpdated bool
+		var boardMode string
+		var finalBoardScore int64
 		var boardReached int64
 		e = s.transaction(r.Context(), func(tx *sql.Tx) error {
 			boardScoreUpdated = false
+			boardMode = "max"
+			finalBoardScore = out.Score
 			var existing string
 			e := tx.QueryRowContext(r.Context(), "SELECT payload_hash FROM replays WHERE game_id=? AND player_id=? AND request_id=? FOR UPDATE", g, p, id).Scan(&existing)
 			if e == nil {
@@ -225,6 +230,10 @@ func (s *Service) replayRoutes(m *http.ServeMux) {
 				if requireTicket && b.MatchID == "" {
 					return bad(400, "match_ticket_required")
 				}
+				var m string
+				if mErr := tx.QueryRowContext(r.Context(), "SELECT mode FROM boards WHERE game_id=? AND id=? AND season=?", g, b.Board, b.Season).Scan(&m); mErr == nil && m != "" {
+					boardMode = m
+				}
 			}
 			if b.MatchID != "" {
 				var tGame, tPlayer, tBoard, tSeason, tVersion string
@@ -237,7 +246,7 @@ func (s *Service) replayRoutes(m *http.ServeMux) {
 				if e != nil {
 					return e
 				}
-				if tGame != g || tPlayer != p || tVersion != b.Version || (tBoard != "" && (tBoard != b.Board || tSeason != b.Season)) {
+				if tGame != g || tPlayer != p || tVersion != b.Version || ((b.Board != "" || tBoard != "") && (tBoard != b.Board || tSeason != b.Season)) {
 					return bad(403, "invalid_match_ticket")
 				}
 				if consumedAt.Valid {
@@ -253,26 +262,72 @@ func (s *Service) replayRoutes(m *http.ServeMux) {
 					return e
 				}
 			}
+			// Insert into replays before mutating scores so concurrent identical request_ids serialize cleanly on unique key without double-updating scores.
+			if _, e = tx.ExecContext(r.Context(), "INSERT INTO replays(game_id,player_id,request_id,payload_hash,rule_version,seed,actions,score,state_hash) VALUES(?,?,?,?,?,?,?,?,?)", g, p, id, payloadHash, b.Version, b.Seed, actions, out.Score, strconv.FormatUint(out.StateHash, 10)); e != nil {
+				return e
+			}
 			if b.Board != "" {
 				var old int64
-				e = tx.QueryRowContext(r.Context(), "SELECT score FROM scores WHERE game_id=? AND board_id=? AND season=? AND player_id=?", g, b.Board, b.Season, p).Scan(&old)
+				e = tx.QueryRowContext(r.Context(), "SELECT score FROM scores WHERE game_id=? AND board_id=? AND season=? AND player_id=? FOR UPDATE", g, b.Board, b.Season, p).Scan(&old)
 				if e != nil && e != sql.ErrNoRows {
 					return e
 				}
-				if e == sql.ErrNoRows || out.Score > old {
+				shouldWrite := e == sql.ErrNoRows
+				nextScore := out.Score
+				if e == nil {
+					switch boardMode {
+					case "min":
+						if out.Score < old {
+							shouldWrite = true
+						}
+					case "sum":
+						nextScore = old + out.Score
+						if nextScore > 1000000000 {
+							return bad(400, "abnormal_total")
+						}
+						shouldWrite = true
+					default:
+						if out.Score > old {
+							shouldWrite = true
+						}
+					}
+				}
+				if shouldWrite {
 					reached := time.Now().UnixNano()
-					if _, e = tx.ExecContext(r.Context(), "INSERT INTO scores(game_id,board_id,season,player_id,score,reached_at) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE score=VALUES(score),reached_at=VALUES(reached_at)", g, b.Board, b.Season, p, out.Score, reached); e != nil {
+					var upsertSQL string
+					insertVal := nextScore
+					switch boardMode {
+					case "min":
+						upsertSQL = "INSERT INTO scores(game_id,board_id,season,player_id,score,reached_at) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE reached_at=IF(VALUES(score)<score,VALUES(reached_at),reached_at),score=LEAST(score,VALUES(score))"
+					case "sum":
+						insertVal = out.Score
+						upsertSQL = "INSERT INTO scores(game_id,board_id,season,player_id,score,reached_at) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE score=LEAST(1000000000,score+VALUES(score)),reached_at=VALUES(reached_at)"
+					default:
+						upsertSQL = "INSERT INTO scores(game_id,board_id,season,player_id,score,reached_at) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE reached_at=IF(VALUES(score)>score,VALUES(reached_at),reached_at),score=GREATEST(score,VALUES(score))"
+					}
+					if _, e = tx.ExecContext(r.Context(), upsertSQL, g, b.Board, b.Season, p, insertVal, reached); e != nil {
 						return e
 					}
+					finalBoardScore = nextScore
 					boardReached = reached
 					boardScoreUpdated = true
 				}
 			}
-			_, e = tx.ExecContext(r.Context(), "INSERT INTO replays(game_id,player_id,request_id,payload_hash,rule_version,seed,actions,score,state_hash) VALUES(?,?,?,?,?,?,?,?,?)", g, p, id, payloadHash, b.Version, b.Seed, actions, out.Score, strconv.FormatUint(out.StateHash, 10))
-			return e
+			return nil
 		})
+		var me *mysql.MySQLError
+		if errors.As(e, &me) && me.Number == 1062 {
+			var existing string
+			if qErr := s.DB.QueryRowContext(r.Context(), "SELECT payload_hash FROM replays WHERE game_id=? AND player_id=? AND request_id=?", g, p, id).Scan(&existing); qErr == nil {
+				if existing != payloadHash {
+					e = bad(409, "idempotency_conflict")
+				} else {
+					e = nil
+				}
+			}
+		}
 		if e == nil && boardScoreUpdated {
-			s.updateBoardScoreRedis(r.Context(), g, b.Board, b.Season, "max", p, out.Score, boardReached)
+			s.updateBoardScoreRedis(r.Context(), g, b.Board, b.Season, boardMode, p, finalBoardScore, boardReached)
 		}
 		return map[string]any{"valid": out.Valid, "score": out.Score, "state_hash": strconv.FormatUint(out.StateHash, 10), "finished": out.Finished, "victory": out.Victory, "trust": trust}, e
 	})

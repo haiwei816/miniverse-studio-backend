@@ -301,10 +301,11 @@ func runLaunchingWindowTest(t *testing.T, redisAddr, prefix string) {
 	defer svcA.Close()
 
 	ctx := context.Background()
+	gameID := prefix + "-sky-island"
 	r1, err := svcA.matchmaker.EnqueueMatch(ctx, MatchRequest{
-		GameID:     "sky-island",
+		GameID:     gameID,
 		PlayerID:   prefix + "-p1",
-		Mode:       prefix + "-mode",
+		Mode:       ModeArenaV1,
 		MinPlayers: 2,
 		MaxTicks:   20,
 	})
@@ -316,9 +317,9 @@ func runLaunchingWindowTest(t *testing.T, redisAddr, prefix string) {
 	matchErr := make(chan error, 1)
 	go func() {
 		res, err := svcA.matchmaker.EnqueueMatch(ctx, MatchRequest{
-			GameID:     "sky-island",
+			GameID:     gameID,
 			PlayerID:   prefix + "-p2",
-			Mode:       prefix + "-mode",
+			Mode:       ModeArenaV1,
 			MinPlayers: 2,
 			MaxTicks:   20,
 		})
@@ -328,7 +329,7 @@ func runLaunchingWindowTest(t *testing.T, redisAddr, prefix string) {
 
 	<-inCreate
 	// While launchRoom is blocked creating the remote room, p1 polling QueueStatus must see "matching" instead of 404.
-	midStatus, err := svcA.matchmaker.QueueStatusContext(ctx, "sky-island", r1.QueueID, prefix+"-p1")
+	midStatus, err := svcA.matchmaker.QueueStatusContext(ctx, gameID, r1.QueueID, prefix+"-p1")
 	if err != nil {
 		close(releaseCreate)
 		t.Fatalf("expected matching status during launch window, got err=%v", err)
@@ -344,7 +345,7 @@ func runLaunchingWindowTest(t *testing.T, redisAddr, prefix string) {
 	}
 	<-matchDone
 
-	finalP1, err := svcA.matchmaker.QueueStatusContext(ctx, "sky-island", r1.QueueID, prefix+"-p1")
+	finalP1, err := svcA.matchmaker.QueueStatusContext(ctx, gameID, r1.QueueID, prefix+"-p1")
 	if err != nil || finalP1.Status != "matched" || finalP1.Ticket == "" {
 		t.Fatalf("expected final matched ticket for p1, got %+v err=%v", finalP1, err)
 	}
@@ -383,8 +384,9 @@ func runResidualPlayerRotationTest(t *testing.T, redisAddr, prefix string) {
 	defer svcB.Close()
 
 	ctx := context.Background()
-	mode := prefix + "-mode"
-	qKey := "sky-island:" + mode
+	gameID := prefix + "-sky-island"
+	mode := ModeArenaV1
+	qKey := matchQueueKey(gameID, mode, 2, 4)
 	zKey, mKey, _ := mqKeys(qKey)
 
 	// Simulate an unpopped residual state where 2 earlier players (res-1, res-2) and 1 later player (res-3)
@@ -392,7 +394,7 @@ func runResidualPlayerRotationTest(t *testing.T, redisAddr, prefix string) {
 	oldQID := "mq_old_" + prefix
 	nowMs := time.Now().UnixMilli()
 	_ = rdb.HSet(ctx, mKey, "queue_id", oldQID, "min_players", "2", "req", `{"mode":"`+mode+`","min_players":2,"max_players":4}`).Err()
-	_ = svcA.matchmaker.store.SaveQueuePointer(ctx, oldQID, "sky-island", mode, 2)
+	_ = svcA.matchmaker.store.SaveQueuePointer(ctx, oldQID, gameID, mode, 2, 4)
 	// Seed res-1 earlier than res-2 so ZPOPMIN pops res-1 + res-2, leaving res-3 behind.
 	_, _ = matchRollbackScript.Run(ctx, rdb, []string{zKey, mKey, "mv:rt:mq:{" + qKey + "}:launching"}, oldQID, "2", `{"mode":"`+mode+`"}`, fmt.Sprintf("%d", nowMs-100), "120000", prefix+"-p1").Result()
 
@@ -402,7 +404,7 @@ func runResidualPlayerRotationTest(t *testing.T, redisAddr, prefix string) {
 
 	// Note: with 2 players already in ZSET, next EnqueueMatch (p2 at nowMs) makes count=3 >= 2, popping p1(t-100) & p2(t) and leaving p3(t+100) residual!
 	r2, err := svcA.matchmaker.EnqueueMatch(ctx, MatchRequest{
-		GameID:     "sky-island",
+		GameID:     gameID,
 		PlayerID:   prefix + "-p2",
 		Mode:       mode,
 		MinPlayers: 2,
@@ -413,7 +415,7 @@ func runResidualPlayerRotationTest(t *testing.T, redisAddr, prefix string) {
 	}
 
 	// Residual p3 polls using oldQID: must NOT get player_not_in_match; must still see queued with rotated queue_id!
-	st3, err := svcB.matchmaker.QueueStatusContext(ctx, "sky-island", oldQID, prefix+"-p3")
+	st3, err := svcB.matchmaker.QueueStatusContext(ctx, gameID, oldQID, prefix+"-p3")
 	if err != nil {
 		t.Fatalf("residual player QueueStatus failed: %v", err)
 	}
@@ -423,7 +425,7 @@ func runResidualPlayerRotationTest(t *testing.T, redisAddr, prefix string) {
 
 	// p4 joins -> matches with p3. Polling with EITHER oldQID or rotated st3.QueueID returns p3's matched ticket!
 	r4, err := svcB.matchmaker.EnqueueMatch(ctx, MatchRequest{
-		GameID:     "sky-island",
+		GameID:     gameID,
 		PlayerID:   prefix + "-p4",
 		Mode:       mode,
 		MinPlayers: 2,
@@ -432,7 +434,7 @@ func runResidualPlayerRotationTest(t *testing.T, redisAddr, prefix string) {
 	if err != nil || r4.Status != "matched" {
 		t.Fatalf("expected p4 matched with p3, got %+v err=%v", r4, err)
 	}
-	st3Matched, err := svcA.matchmaker.QueueStatusContext(ctx, "sky-island", oldQID, prefix+"-p3")
+	st3Matched, err := svcA.matchmaker.QueueStatusContext(ctx, gameID, oldQID, prefix+"-p3")
 	if err != nil || st3Matched.Status != "matched" || st3Matched.RoomID != r4.RoomID || st3Matched.Ticket == "" {
 		t.Fatalf("expected p3 matched ticket via oldQID after rotation, got %+v err=%v", st3Matched, err)
 	}
@@ -481,9 +483,9 @@ func TestRedisMatchmakerBackToBackMatchDoesNotReturnStaleTicket(t *testing.T) {
 
 	ctx := context.Background()
 	r1, err := svcA.matchmaker.EnqueueMatch(ctx, MatchRequest{
-		GameID:     "sky-island",
+		GameID:     "b2b-sky-island",
 		PlayerID:   "b2b-p1",
-		Mode:       "b2b-mode",
+		Mode:       ModeArenaV1,
 		MinPlayers: 2,
 		MaxTicks:   20,
 	})
@@ -492,9 +494,9 @@ func TestRedisMatchmakerBackToBackMatchDoesNotReturnStaleTicket(t *testing.T) {
 	}
 
 	r2, err := svcB.matchmaker.EnqueueMatch(ctx, MatchRequest{
-		GameID:     "sky-island",
+		GameID:     "b2b-sky-island",
 		PlayerID:   "b2b-p2",
-		Mode:       "b2b-mode",
+		Mode:       ModeArenaV1,
 		MinPlayers: 2,
 		MaxTicks:   20,
 	})
@@ -503,16 +505,16 @@ func TestRedisMatchmakerBackToBackMatchDoesNotReturnStaleTicket(t *testing.T) {
 	}
 	room1 := r2.RoomID
 
-	m1, err := svcB.matchmaker.QueueStatusContext(ctx, "sky-island", r1.QueueID, "b2b-p1")
+	m1, err := svcB.matchmaker.QueueStatusContext(ctx, "b2b-sky-island", r1.QueueID, "b2b-p1")
 	if err != nil || m1.Status != "matched" || m1.RoomID != room1 {
 		t.Fatalf("expected p1 matched into room1=%s, got %+v err=%v", room1, m1, err)
 	}
 
 	// Re-queue p1 immediately within assignmentTTL: must NOT return stale room1 ticket.
 	rNext, err := svcA.matchmaker.EnqueueMatch(ctx, MatchRequest{
-		GameID:     "sky-island",
+		GameID:     "b2b-sky-island",
 		PlayerID:   "b2b-p1",
-		Mode:       "b2b-mode",
+		Mode:       ModeArenaV1,
 		MinPlayers: 2,
 		MaxTicks:   20,
 	})
@@ -520,7 +522,7 @@ func TestRedisMatchmakerBackToBackMatchDoesNotReturnStaleTicket(t *testing.T) {
 		t.Fatalf("expected fresh queued entry for p1 match 2, got %+v err=%v", rNext, err)
 	}
 
-	pollNext, err := svcB.matchmaker.QueueStatusContext(ctx, "sky-island", rNext.QueueID, "b2b-p1")
+	pollNext, err := svcB.matchmaker.QueueStatusContext(ctx, "b2b-sky-island", rNext.QueueID, "b2b-p1")
 	if err != nil {
 		t.Fatalf("QueueStatus on match 2 failed: %v", err)
 	}
@@ -529,9 +531,9 @@ func TestRedisMatchmakerBackToBackMatchDoesNotReturnStaleTicket(t *testing.T) {
 	}
 
 	r3, err := svcB.matchmaker.EnqueueMatch(ctx, MatchRequest{
-		GameID:     "sky-island",
+		GameID:     "b2b-sky-island",
 		PlayerID:   "b2b-p3",
-		Mode:       "b2b-mode",
+		Mode:       ModeArenaV1,
 		MinPlayers: 2,
 		MaxTicks:   20,
 	})
@@ -539,7 +541,7 @@ func TestRedisMatchmakerBackToBackMatchDoesNotReturnStaleTicket(t *testing.T) {
 		t.Fatalf("expected p3 matched into a new room != %s, got %+v err=%v", room1, r3, err)
 	}
 
-	m2, err := svcA.matchmaker.QueueStatusContext(ctx, "sky-island", rNext.QueueID, "b2b-p1")
+	m2, err := svcA.matchmaker.QueueStatusContext(ctx, "b2b-sky-island", rNext.QueueID, "b2b-p1")
 	if err != nil || m2.Status != "matched" || m2.RoomID != r3.RoomID || m2.RoomID == room1 {
 		t.Fatalf("expected p1 matched into new room=%s (not %s), got %+v err=%v", r3.RoomID, room1, m2, err)
 	}

@@ -118,16 +118,25 @@
     const resumeSeq = useSeq && state.initialized ? lastSeq : 0;
 
     setStatus(resumeSeq > 0 ? `正在基于 seq=${resumeSeq} 重连…` : '正在连接 WebSocket…');
-    ws = new WebSocket(url);
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'hello', ticket: ticketInfo.ticket, last_seq: resumeSeq }));
+    const sock = new WebSocket(url);
+    ws = sock;
+    sock.onopen = () => {
+      if (ws !== sock) return;
+      sock.send(JSON.stringify({ type: 'hello', ticket: ticketInfo.ticket, last_seq: resumeSeq }));
       setStatus('已连接 20Hz 房间', 'ok');
       el.btnDisconnect.disabled = false;
       el.btnSpeedHack.disabled = false;
       startLoops();
     };
-    ws.onmessage = (ev) => {
-      const frame = JSON.parse(ev.data);
+    sock.onmessage = (ev) => {
+      if (ws !== sock) return;
+      let frame;
+      try {
+        frame = JSON.parse(ev.data);
+      } catch {
+        log('收到无法解析的帧，已忽略');
+        return;
+      }
       if (frame.type === 'pong' && frame.client_ts) {
         el.rtt.textContent = String(Math.max(0, Date.now() - frame.client_ts));
         return;
@@ -170,7 +179,8 @@
         log(`server error: ${frame.error}`);
       }
     };
-    ws.onclose = () => {
+    sock.onclose = () => {
+      if (ws !== sock) return;
       stopLoops();
     };
   }

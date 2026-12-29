@@ -1,6 +1,7 @@
 package realtime
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 )
@@ -33,13 +34,16 @@ type OrbState struct {
 }
 
 type TickDeltaView struct {
-	Seq         uint64        `json:"seq"`
-	Tick        int           `json:"tick"`
-	Keyframe    bool          `json:"keyframe,omitempty"`
-	Players     []PlayerState `json:"players,omitempty"`
-	Orbs        []OrbState    `json:"orbs,omitempty"`
-	OrbsAdded   []OrbState    `json:"orbs_added,omitempty"`
-	OrbsRemoved []uint32      `json:"orbs_removed,omitempty"`
+	Seq         uint64          `json:"seq"`
+	Tick        int             `json:"tick,omitempty"`
+	Keyframe    bool            `json:"keyframe,omitempty"`
+	Players     []PlayerState   `json:"players,omitempty"`
+	Orbs        []OrbState      `json:"orbs,omitempty"`
+	OrbsAdded   []OrbState      `json:"orbs_added,omitempty"`
+	OrbsRemoved []uint32        `json:"orbs_removed,omitempty"`
+	Kind        string          `json:"kind,omitempty"`
+	From        string          `json:"from,omitempty"`
+	Payload     json.RawMessage `json:"payload,omitempty"`
 }
 
 type PlayerInputCmd struct {

@@ -9,6 +9,7 @@ import (
 	"miniverse/backend/internal/mq"
 	"miniverse/backend/internal/telemetry"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -72,15 +73,21 @@ type Service struct {
 	Telemetry         TelemetryPort
 	OpsAgentSecretKey []byte
 
-	opsMu       sync.RWMutex
-	opsProtocol string
-	opsURL      string
-	opsAPIKey   string
-	opsModel    string
-	opsActive   chan struct{}
+	opsMu           sync.RWMutex
+	opsProtocol     string
+	opsURL          string
+	opsAPIKey       string
+	opsModel        string
+	opsKeyPersisted bool
+	opsKeySource    string
+	opsActive       chan struct{}
 }
 
 func New(backend BackendPort, cfg OpsAgentInitConfig) *Service {
+	keySource := ""
+	if strings.TrimSpace(cfg.APIKey) != "" {
+		keySource = "environment"
+	}
 	svc := &Service{
 		Backend:           backend,
 		OpsAgentSecretKey: cfg.SecretKey,
@@ -88,6 +95,8 @@ func New(backend BackendPort, cfg OpsAgentInitConfig) *Service {
 		opsURL:            cfg.URL,
 		opsAPIKey:         cfg.APIKey,
 		opsModel:          cfg.Model,
+		opsKeyPersisted:   false,
+		opsKeySource:      keySource,
 		opsActive:         make(chan struct{}, 8),
 	}
 	if backend != nil {

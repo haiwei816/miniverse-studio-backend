@@ -25,7 +25,10 @@ const (
 	heartbeatTTL      = 15 * time.Second
 )
 
-var ErrInstanceDraining = errors.New("instance_draining")
+var (
+	ErrInstanceDraining = errors.New("instance_draining")
+	ErrDuplicateRoomID  = errors.New("duplicate_room_id")
+)
 
 type InstanceInfo struct {
 	InstanceID  string        `json:"instance_id"`
@@ -42,20 +45,25 @@ type InstanceInfo struct {
 //   - mu guards state and the rooms map; never held while waiting on channel/ticker I/O.
 //   - drainedCh is closed once when state is Draining/Shutdown and len(rooms) reaches 0.
 type Registry struct {
-	mu          sync.RWMutex
-	instanceID  string
-	internalURL string
-	publicWSURL string
-	state       InstanceState
-	rooms       map[string]*Room
-	redis       *redis.Client
-	tel         *telemetry.Recorder
-	stopHBOnce  sync.Once
-	stopHBCh    chan struct{}
-	hbDoneCh    chan struct{}
-	drainedOnce sync.Once
-	drainedCh   chan struct{}
-	drainWG     sync.WaitGroup
+	mu            sync.RWMutex
+	instanceID    string
+	internalURL   string
+	publicWSURL   string
+	state         InstanceState
+	rooms         map[string]*Room
+	redis         *redis.Client
+	tel           *telemetry.Recorder
+	stopHBOnce    sync.Once
+	stopHBCh      chan struct{}
+	hbDoneCh      chan struct{}
+	drainedClosed    bool
+	drainedCh        chan struct{}
+	drainAbortClosed bool
+	drainAbortCh     chan struct{}
+	drainGen         uint64
+	drainActive      int
+	drainDoneCh      chan struct{}
+	drainCancel      context.CancelFunc
 }
 
 // SetEndpoints configures advertised internal HTTP and public WebSocket URLs and refreshes heartbeat.
@@ -118,9 +126,10 @@ func NewRegistry(instanceID string, rdb *redis.Client, tel *telemetry.Recorder) 
 		rooms:      make(map[string]*Room),
 		redis:      rdb,
 		tel:        tel,
-		stopHBCh:   make(chan struct{}),
-		hbDoneCh:   make(chan struct{}),
-		drainedCh:  make(chan struct{}),
+		stopHBCh:     make(chan struct{}),
+		hbDoneCh:     make(chan struct{}),
+		drainedCh:    make(chan struct{}),
+		drainAbortCh: make(chan struct{}),
 	}
 	reg.writeHeartbeat(context.Background())
 	go reg.heartbeatLoop()
@@ -128,6 +137,12 @@ func NewRegistry(instanceID string, rdb *redis.Client, tel *telemetry.Recorder) 
 }
 
 func (r *Registry) InstanceID() string { return r.instanceID }
+
+func (r *Registry) PublicWSURL() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.publicWSURL
+}
 
 func (r *Registry) State() InstanceState {
 	r.mu.RLock()
@@ -147,19 +162,33 @@ func (r *Registry) RegisterRoom(room *Room) error {
 		r.mu.Unlock()
 		return ErrInstanceDraining
 	}
+	if _, exists := r.rooms[room.cfg.RoomID]; exists {
+		r.mu.Unlock()
+		return ErrDuplicateRoomID
+	}
 	r.rooms[room.cfg.RoomID] = room
 	r.mu.Unlock()
 	return nil
 }
 
 func (r *Registry) UnregisterRoom(roomID string) {
+	r.UnregisterRoomIfMatch(roomID, nil)
+}
+
+func (r *Registry) UnregisterRoomIfMatch(roomID string, expected *Room) bool {
 	r.mu.Lock()
-	delete(r.rooms, roomID)
-	emptyDraining := (r.state == StateDraining || r.state == StateShutdown) && len(r.rooms) == 0
-	r.mu.Unlock()
-	if emptyDraining {
-		r.signalDrained()
+	if expected != nil {
+		if cur, ok := r.rooms[roomID]; !ok || cur != expected {
+			r.mu.Unlock()
+			return false
+		}
 	}
+	delete(r.rooms, roomID)
+	if (r.state == StateDraining || r.state == StateShutdown) && len(r.rooms) == 0 {
+		r.closeDrainedLocked()
+	}
+	r.mu.Unlock()
+	return true
 }
 
 func (r *Registry) GetRoom(roomID string) (*Room, bool) {
@@ -171,26 +200,44 @@ func (r *Registry) GetRoom(roomID string) (*Room, bool) {
 
 func (r *Registry) BeginDrain(ctx context.Context) error {
 	r.mu.Lock()
-	if r.state != StateShutdown {
+	if r.state != StateDraining && r.state != StateShutdown {
 		r.state = StateDraining
+		r.drainGen++
+	} else if r.drainGen == 0 {
+		r.drainGen = 1
 	}
-	empty := len(r.rooms) == 0
+	gen := r.drainGen
+	r.enterDrainWaiterLocked()
+	if len(r.rooms) == 0 {
+		r.closeDrainedLocked()
+	}
+	drainedCh := r.drainedCh
+	abortCh := r.drainAbortCh
 	r.mu.Unlock()
+	defer r.leaveDrainWaiter()
 
 	r.writeHeartbeat(ctx)
-	if empty {
-		r.signalDrained()
-	}
+	return r.waitDrainGeneration(ctx, gen, drainedCh, abortCh)
+}
 
+func (r *Registry) waitDrainGeneration(ctx context.Context, gen uint64, drainedCh, abortCh chan struct{}) error {
 	select {
-	case <-r.drainedCh:
+	case <-drainedCh:
+		r.setStateIfGen(gen, StateShutdown)
+		return nil
+	case <-abortCh:
+		return context.Canceled
 	case <-ctx.Done():
+		r.mu.RLock()
+		stale := r.drainGen != gen
+		r.mu.RUnlock()
+		if stale {
+			return ctx.Err()
+		}
 		r.forceStopRemaining()
-		r.setState(StateShutdown)
+		r.setStateIfGen(gen, StateShutdown)
 		return ctx.Err()
 	}
-	r.setState(StateShutdown)
-	return nil
 }
 
 // StartDrain transitions the node into Draining synchronously and waits asynchronously for rooms to finish.
@@ -199,34 +246,74 @@ func (r *Registry) StartDrain(timeout time.Duration) {
 		timeout = 10 * time.Second
 	}
 	r.mu.Lock()
-	if r.state != StateShutdown {
-		r.state = StateDraining
+	if r.state == StateShutdown {
+		r.mu.Unlock()
+		return
 	}
-	empty := len(r.rooms) == 0
+	if r.state != StateDraining {
+		r.state = StateDraining
+		r.drainGen++
+	} else if r.drainGen == 0 {
+		r.drainGen = 1
+	}
+	gen := r.drainGen
+	if len(r.rooms) == 0 {
+		r.closeDrainedLocked()
+		r.state = StateShutdown
+		r.mu.Unlock()
+		r.writeHeartbeat(context.Background())
+		return
+	}
+	if r.drainCancel != nil {
+		r.mu.Unlock()
+		r.writeHeartbeat(context.Background())
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	r.drainCancel = cancel
+	r.enterDrainWaiterLocked()
+	drainedCh := r.drainedCh
+	abortCh := r.drainAbortCh
 	r.mu.Unlock()
 
 	r.writeHeartbeat(context.Background())
-	if empty {
-		r.signalDrained()
-		r.setState(StateShutdown)
-		return
-	}
-	r.drainWG.Add(1)
 	go func() {
-		defer r.drainWG.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-		_ = r.BeginDrain(ctx)
+		defer func() {
+			cancel()
+			r.mu.Lock()
+			if r.drainGen == gen {
+				r.drainCancel = nil
+			}
+			r.mu.Unlock()
+			r.leaveDrainWaiter()
+		}()
+		_ = r.waitDrainGeneration(ctx, gen, drainedCh, abortCh)
 	}()
 }
 
 // Resume returns a Draining or Shutdown node back to Running so it can accept new rooms again.
 func (r *Registry) Resume() {
-	r.drainWG.Wait()
+	r.mu.Lock()
+	r.drainGen++
+	r.closeDrainAbortLocked()
+	if r.drainCancel != nil {
+		r.drainCancel()
+		r.drainCancel = nil
+	}
+	waitCh := r.drainDoneCh
+	waiting := r.drainActive > 0
+	r.mu.Unlock()
+
+	if waiting && waitCh != nil {
+		<-waitCh
+	}
+
 	r.mu.Lock()
 	r.state = StateRunning
 	r.drainedCh = make(chan struct{})
-	r.drainedOnce = sync.Once{}
+	r.drainedClosed = false
+	r.drainAbortCh = make(chan struct{})
+	r.drainAbortClosed = false
 	r.mu.Unlock()
 	r.writeHeartbeat(context.Background())
 }
@@ -236,10 +323,24 @@ func (r *Registry) Close() {
 		close(r.stopHBCh)
 	})
 	<-r.hbDoneCh
+	r.mu.Lock()
+	r.closeDrainAbortLocked()
+	if r.drainCancel != nil {
+		r.drainCancel()
+		r.drainCancel = nil
+	}
+	r.mu.Unlock()
 	r.forceStopRemaining()
-	r.setState(StateShutdown)
-	r.signalDrained()
-	r.drainWG.Wait()
+	r.mu.Lock()
+	r.state = StateShutdown
+	r.closeDrainedLocked()
+	waitCh := r.drainDoneCh
+	waiting := r.drainActive > 0
+	r.mu.Unlock()
+	r.writeHeartbeat(context.Background())
+	if waiting && waitCh != nil {
+		<-waitCh
+	}
 }
 
 func (r *Registry) Snapshot(ctx context.Context, gameID string) map[string]any {
@@ -284,12 +385,44 @@ func (r *Registry) Snapshot(ctx context.Context, gameID string) map[string]any {
 	}
 }
 
-func (r *Registry) signalDrained() {
-	r.drainedOnce.Do(func() { close(r.drainedCh) })
+func (r *Registry) closeDrainedLocked() {
+	if !r.drainedClosed {
+		r.drainedClosed = true
+		close(r.drainedCh)
+	}
 }
 
-func (r *Registry) setState(st InstanceState) {
+func (r *Registry) closeDrainAbortLocked() {
+	if !r.drainAbortClosed {
+		r.drainAbortClosed = true
+		close(r.drainAbortCh)
+	}
+}
+
+func (r *Registry) enterDrainWaiterLocked() {
+	if r.drainActive == 0 {
+		r.drainDoneCh = make(chan struct{})
+	}
+	r.drainActive++
+}
+
+func (r *Registry) leaveDrainWaiter() {
 	r.mu.Lock()
+	if r.drainActive > 0 {
+		r.drainActive--
+		if r.drainActive == 0 && r.drainDoneCh != nil {
+			close(r.drainDoneCh)
+		}
+	}
+	r.mu.Unlock()
+}
+
+func (r *Registry) setStateIfGen(gen uint64, st InstanceState) {
+	r.mu.Lock()
+	if r.drainGen != gen {
+		r.mu.Unlock()
+		return
+	}
 	r.state = st
 	r.mu.Unlock()
 	r.writeHeartbeat(context.Background())

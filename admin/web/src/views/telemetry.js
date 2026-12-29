@@ -41,6 +41,7 @@ export const TelemetryView = defineComponent({
     const liveReason = ref("");
     const liveSaving = ref(false);
     let lastGame = "";
+    let liveConfigGame = "";
 
     let generation = 0;
     let activeAbort = null;
@@ -67,6 +68,12 @@ export const TelemetryView = defineComponent({
         loading.value = false;
         return;
       }
+      if (targetGame !== lastGame) {
+        overview.value = null;
+        statsData.value = { defs: [], globals: [] };
+        feedbacks.value = [];
+        lastGame = targetGame;
+      }
       activeAbort = new AbortController();
       loading.value = true;
       failure.value = "";
@@ -74,31 +81,36 @@ export const TelemetryView = defineComponent({
       const since = windowSince();
       const ver = versionFilter.value.trim();
       try {
-        const ovQ = new URLSearchParams({ since: String(since) });
-        if (ver) ovQ.set("client_version", ver);
-
-        const fbQ = new URLSearchParams({ limit: "100" });
-        if (fbCategory.value) fbQ.set("category", fbCategory.value);
-        if (fbStatus.value) fbQ.set("status", fbStatus.value);
-        if (ver) fbQ.set("client_version", ver);
-
-        const [ovRes, stRes, fbRes, lcRes] = await Promise.all([
-          request(`/gm/games/${g}/telemetry/overview?${ovQ}`, { signal: activeAbort.signal }),
-          request(`/gm/games/${g}/stats`, { signal: activeAbort.signal }),
-          request(`/gm/games/${g}/feedback?${fbQ}`, { signal: activeAbort.signal }),
-          request(`/gm/games/${g}/live-config`, { signal: activeAbort.signal }),
-        ]);
-        if (run !== generation || targetGame !== props.game) return;
-        const gameChanged = targetGame !== lastGame;
-        lastGame = targetGame;
-        if (gameChanged) liveDirty.value = false;
-        overview.value = ovRes;
-        statsData.value = stRes || { defs: [], globals: [] };
-        feedbacks.value = (fbRes && fbRes.items) || [];
-        liveConfig.value = lcRes || null;
-        if (gameChanged || !liveDirty.value) {
-          liveEditor.value = JSON.stringify((lcRes && lcRes.config) || {}, null, 2);
-          liveDirty.value = false;
+        const currentTab = tab.value;
+        if (currentTab === "overview") {
+          const ovQ = new URLSearchParams({ since: String(since) });
+          if (ver) ovQ.set("client_version", ver);
+          const [ovRes, stRes] = await Promise.all([
+            request(`/gm/games/${g}/telemetry/overview?${ovQ}`, { signal: activeAbort.signal }),
+            request(`/gm/games/${g}/stats`, { signal: activeAbort.signal }),
+          ]);
+          if (run !== generation || targetGame !== props.game) return;
+          overview.value = ovRes;
+          statsData.value = stRes || { defs: [], globals: [] };
+        } else if (currentTab === "feedback") {
+          const fbQ = new URLSearchParams({ limit: "100" });
+          if (fbCategory.value) fbQ.set("category", fbCategory.value);
+          if (fbStatus.value) fbQ.set("status", fbStatus.value);
+          if (ver) fbQ.set("client_version", ver);
+          const fbRes = await request(`/gm/games/${g}/feedback?${fbQ}`, { signal: activeAbort.signal });
+          if (run !== generation || targetGame !== props.game) return;
+          feedbacks.value = (fbRes && fbRes.items) || [];
+        } else if (currentTab === "liveconfig") {
+          const lcRes = await request(`/gm/games/${g}/live-config`, { signal: activeAbort.signal });
+          if (run !== generation || targetGame !== props.game) return;
+          const gameChanged = targetGame !== liveConfigGame;
+          liveConfigGame = targetGame;
+          if (gameChanged) liveDirty.value = false;
+          liveConfig.value = lcRes || null;
+          if (gameChanged || !liveDirty.value) {
+            liveEditor.value = JSON.stringify((lcRes && lcRes.config) || {}, null, 2);
+            liveDirty.value = false;
+          }
         }
       } catch (e) {
         if (e && e.name === "AbortError") return;
@@ -198,8 +210,16 @@ export const TelemetryView = defineComponent({
       liveDirty.value = false;
     }
 
-    watch(() => [props.game, props.tick, windowRange.value], load, { immediate: true });
-    onBeforeUnmount(() => activeAbort && activeAbort.abort());
+    let filterTimer = null;
+    watch(() => [props.game, props.tick, tab.value, windowRange.value], load, { immediate: true });
+    watch(versionFilter, () => {
+      if (filterTimer) clearTimeout(filterTimer);
+      filterTimer = setTimeout(load, 250);
+    });
+    onBeforeUnmount(() => {
+      if (filterTimer) clearTimeout(filterTimer);
+      if (activeAbort) activeAbort.abort();
+    });
 
     return {
       TABS, WINDOWS, tab, windowRange, versionFilter, loading, failure,
@@ -222,7 +242,7 @@ export const TelemetryView = defineComponent({
     </div>
 
     <error-box v-if="failure" :text="failure" @retry="load" />
-    <skeleton-rows v-else-if="loading && !overview" :rows="4" />
+    <skeleton-rows v-else-if="(tab === 'overview' && loading && !overview) || (tab === 'liveconfig' && loading && !liveConfig)" :rows="4" />
 
     <template v-else-if="tab === 'overview'">
       <section class="grid-stats" aria-label="埋点与退局率指标">

@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
+	"github.com/go-sql-driver/mysql"
 	"log"
 	"miniverse/backend/internal/database"
 	"os"
@@ -62,6 +64,11 @@ func main() {
 		}
 		for _, q := range splitSQL(string(b)) {
 			if _, e = conn.ExecContext(ctx, q); e != nil {
+				var me *mysql.MySQLError
+				if errors.As(e, &me) && isIdempotentDDLError(me.Number) {
+					log.Print("skipping already-applied DDL in ", name, ": mysql_code=", me.Number)
+					continue
+				}
 				log.Fatal("migration failed: ", name, ": ", e)
 			}
 		}
@@ -77,6 +84,11 @@ func main() {
 		}
 		log.Print("applied ", name)
 	}
+}
+
+func isIdempotentDDLError(code uint16) bool {
+	// 1050: Table already exists, 1060: Duplicate column name, 1061: Duplicate key name.
+	return code == 1050 || code == 1060 || code == 1061
 }
 
 // splitSQL splits migration scripts on top-level semicolons while ignoring

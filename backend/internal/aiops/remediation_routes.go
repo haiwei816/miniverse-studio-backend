@@ -108,6 +108,16 @@ func (s *Service) validateRemediationUndoRequest(ctx context.Context, gameID str
 	if state != "completed" && state != "partial_failed" && state != "canary_paused" {
 		return gamebackend.Bad(409, "remediation_job_not_undoable")
 	}
+	var existingUndo int
+	if err := s.Backend.DBHandle().QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM remediation_jobs WHERE game_id=? AND parent_job_id=? AND mode='undo' AND state<>'failed'",
+		gameID, strings.TrimSpace(b.SourceJobID),
+	).Scan(&existingUndo); err != nil {
+		return err
+	}
+	if existingUndo > 0 {
+		return gamebackend.Bad(409, "remediation_job_already_undone")
+	}
 	return nil
 }
 
@@ -172,8 +182,27 @@ func (s *Service) approveRemediationUndoTx(ctx context.Context, tx *sql.Tx, a ga
 	if srcMode != "remediation" {
 		return gamebackend.Bad(400, "invalid_undo_source")
 	}
+	if srcState != "completed" && srcState != "partial_failed" && srcState != "canary_paused" {
+		return gamebackend.Bad(409, "remediation_job_not_undoable")
+	}
+	var existingUndo int
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM remediation_jobs WHERE game_id=? AND parent_job_id=? AND mode='undo' AND state<>'failed' FOR UPDATE",
+		a.Game, srcID,
+	).Scan(&existingUndo); err != nil {
+		return err
+	}
+	if existingUndo > 0 {
+		return gamebackend.Bad(409, "remediation_job_already_undone")
+	}
 	jobID := "rem-" + gamebackend.RandomHex()[:16]
 	now := time.Now().Unix()
+	if _, err := tx.ExecContext(ctx,
+		"UPDATE remediation_jobs SET state='undone',updated_at=? WHERE game_id=? AND id=?",
+		now, a.Game, srcID,
+	); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx,
 		"INSERT INTO remediation_jobs(id,game_id,request_id,cohort_id,parent_job_id,mode,risk_level,canary_size,canary_passed,state,total_players,dry_run_summary,actions_dsl,created_at,updated_at) VALUES(?,?,?,'',?,'undo','normal',0,FALSE,'queued',0,JSON_OBJECT(),JSON_ARRAY(),?,?)",
 		jobID, a.Game, reqID, srcID, now, now,

@@ -180,6 +180,8 @@ func (c *domainLoopsConn) QueryContext(_ context.Context, q string, args []drive
 		return &domainLoopsRows{cols: []string{"active"}, values: [][]driver.Value{{true}}}, nil
 	case strings.Contains(q, "FROM accounts WHERE secret_hash"):
 		return &domainLoopsRows{cols: []string{"id"}, values: [][]driver.Value{{"player-1"}}}, nil
+	case strings.Contains(q, "FROM platform_credentials"):
+		return &domainLoopsRows{cols: []string{"username"}}, nil
 	case strings.Contains(q, "FROM profiles"):
 		if strings.HasPrefix(q, "SELECT name FROM profiles") {
 			return &domainLoopsRows{cols: []string{"name"}, values: [][]driver.Value{{"Player One"}}}, nil
@@ -221,7 +223,9 @@ func (c *domainLoopsConn) QueryContext(_ context.Context, q string, args []drive
 						cnt++
 					}
 				} else {
-					cnt++
+					if strings.HasPrefix(key, ":") {
+						cnt++
+					}
 				}
 			}
 		}
@@ -551,7 +555,7 @@ func TestPlayerBanEnforcementAtomicKickAndMCPFreeze(t *testing.T) {
 		t.Fatalf("expected operator ban rejected, got %d %s", w.Code, w.Body.String())
 	}
 
-	// Admin bans player-1 and kicks sessions atomically.
+	// Admin bans player-1 in card-game: kicks card-game sessions/grants ONLY, keeping platform session intact.
 	banReq := httptest.NewRequest("POST", "/gm/games/card-game/players/player-1/ban", strings.NewReader(`{"reason":"chargeback fraud"}`))
 	banReq.Header.Set("Authorization", "Bearer gm-admin")
 	w = httptest.NewRecorder()
@@ -559,29 +563,48 @@ func TestPlayerBanEnforcementAtomicKickAndMCPFreeze(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("admin ban failed: %d %s", w.Code, w.Body.String())
 	}
-	if len(f.sessions) != 0 || len(f.gameSessions) != 0 || len(f.launchGrants) != 0 {
-		t.Fatalf("expected all sessions kicked atomically, remaining: s=%d gs=%d lg=%d", len(f.sessions), len(f.gameSessions), len(f.launchGrants))
+	if len(f.sessions) != 1 || len(f.gameSessions) != 0 || len(f.launchGrants) != 0 {
+		t.Fatalf("expected game-scoped kick preserving platform session, remaining: s=%d gs=%d lg=%d", len(f.sessions), len(f.gameSessions), len(f.launchGrants))
 	}
 
-	// Guest relogin blocked with 403 account_suspended.
-	reloginReq := httptest.NewRequest("POST", "/v1/auth/guest", strings.NewReader(`{"secret":"sec-1"}`))
-	w = httptest.NewRecorder()
-	mux.ServeHTTP(w, reloginReq)
-	if w.Code != 403 || !strings.Contains(w.Body.String(), "account_suspended") {
-		t.Fatalf("expected account_suspended on relogin, got %d %s", w.Code, w.Body.String())
-	}
-
-	// Restore session manually to verify actor/scope check also enforces ban.
-	f.mu.Lock()
-	f.sessions["tok-p1"] = "player-1"
-	f.mu.Unlock()
+	// Platform session remains valid on /v1/platform/me when only banned in card-game,
+	// while card-game endpoints are blocked with 403 account_suspended.
 	meReq := httptest.NewRequest("GET", "/v1/platform/me", nil)
 	meReq.Header.Set("Authorization", "Bearer tok-p1")
 	w = httptest.NewRecorder()
 	mux.ServeHTTP(w, meReq)
-	if w.Code != 403 || !strings.Contains(w.Body.String(), "account_suspended") {
-		t.Fatalf("expected account_suspended on actor check, got %d %s", w.Code, w.Body.String())
+	if w.Code != 200 {
+		t.Fatalf("expected platform session still allowed on game-scoped ban, got %d %s", w.Code, w.Body.String())
 	}
+	bannedGameReq := httptest.NewRequest("GET", "/v1/games/card-game/profile", nil)
+	bannedGameReq.Header.Set("Authorization", "Bearer tok-p1")
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, bannedGameReq)
+	if w.Code != 403 || !strings.Contains(w.Body.String(), "account_suspended") {
+		t.Fatalf("expected account_suspended on banned game scope, got %d %s", w.Code, w.Body.String())
+	}
+
+	// Global ban (game_id='') blocks guest relogin and /v1/platform/me.
+	f.mu.Lock()
+	f.bans[":player-1"] = domainLoopsBan{reason: "global ban", bannedBy: "admin", bannedAt: time.Now().Unix()}
+	f.mu.Unlock()
+	s.InvalidateBanCache("player-1")
+	reloginReq := httptest.NewRequest("POST", "/v1/auth/guest", strings.NewReader(`{"secret":"sec-1"}`))
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, reloginReq)
+	if w.Code != 403 || !strings.Contains(w.Body.String(), "account_suspended") {
+		t.Fatalf("expected account_suspended on relogin for global ban, got %d %s", w.Code, w.Body.String())
+	}
+	meReqGlobal := httptest.NewRequest("GET", "/v1/platform/me", nil)
+	meReqGlobal.Header.Set("Authorization", "Bearer tok-p1")
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, meReqGlobal)
+	if w.Code != 403 || !strings.Contains(w.Body.String(), "account_suspended") {
+		t.Fatalf("expected account_suspended on actor check for global ban, got %d %s", w.Code, w.Body.String())
+	}
+	f.mu.Lock()
+	delete(f.bans, ":player-1")
+	f.mu.Unlock()
 
 	// Unban restores player access.
 	unbanReq := httptest.NewRequest("POST", "/gm/games/card-game/players/player-1/unban", strings.NewReader(`{"reason":"appeal accepted"}`))

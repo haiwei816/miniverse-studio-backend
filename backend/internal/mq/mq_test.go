@@ -57,7 +57,15 @@ func (c *mqTestConn) ExecContext(_ context.Context, q string, args []driver.Name
 	defer c.state.mu.Unlock()
 	if strings.Contains(q, "INSERT IGNORE INTO mq_consumed_events") {
 		key := args[0].Value.(string) + ":" + args[1].Value.(string)
+		if c.state.consumed[key] {
+			return driver.RowsAffected(0), nil
+		}
 		c.state.consumed[key] = true
+		return driver.RowsAffected(1), nil
+	}
+	if strings.Contains(q, "DELETE FROM mq_consumed_events") {
+		key := args[0].Value.(string) + ":" + args[1].Value.(string)
+		delete(c.state.consumed, key)
 		return driver.RowsAffected(1), nil
 	}
 	if strings.Contains(q, "UPDATE outbox_events SET status='dlq'") {

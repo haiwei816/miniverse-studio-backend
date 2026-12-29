@@ -153,6 +153,14 @@ func (c *telConn) QueryContext(_ context.Context, q string, args []driver.NamedV
 			cols:   []string{"val", "report_count", "last_reported_at"},
 			values: [][]driver.Value{{ps.val, ps.count, ps.lastReport}},
 		}, nil
+	case strings.Contains(q, "SELECT 1 FROM player_feedback WHERE game_id=? AND id=?"):
+		gid, id := args[0].Value.(string), args[1].Value.(string)
+		for _, fb := range c.f.feedbacks {
+			if fb.gameID == gid && fb.id == id {
+				return &telRows{cols: []string{"1"}, values: [][]driver.Value{{int64(1)}}}, nil
+			}
+		}
+		return &telRows{cols: []string{"1"}}, nil
 	case strings.Contains(q, "SELECT COUNT(*) FROM player_feedback"):
 		gameID, pid, cutoff := args[0].Value.(string), args[1].Value.(string), args[2].Value.(int64)
 		var cnt int64
@@ -362,6 +370,13 @@ func (c *telConn) ExecContext(_ context.Context, q string, args []driver.NamedVa
 				c.f.feedbacks[i].status = st
 				return driver.RowsAffected(1), nil
 			}
+		}
+		return driver.RowsAffected(0), nil
+	case strings.HasPrefix(q, "INSERT IGNORE INTO live_configs"):
+		k := args[0].Value.(string) + "|default"
+		if _, ok := c.f.liveCfg[k]; !ok {
+			c.f.liveCfg[k] = telLiveCfg{version: 0, payload: []byte(`{}`)}
+			return driver.RowsAffected(1), nil
 		}
 		return driver.RowsAffected(0), nil
 	case strings.HasPrefix(q, "UPDATE live_configs SET version=?"):

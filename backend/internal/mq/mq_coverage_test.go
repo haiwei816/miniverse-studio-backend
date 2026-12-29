@@ -106,6 +106,9 @@ func (c *covConn) QueryContext(_ context.Context, q string, args []driver.NamedV
 func (c *covConn) ExecContext(_ context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	c.st.mu.Lock()
 	defer c.st.mu.Unlock()
+	if c.st.queryErr != nil {
+		return nil, c.st.queryErr
+	}
 	switch {
 	case strings.Contains(q, "INSERT IGNORE INTO outbox_events"):
 		eid := args[0].Value.(string)
@@ -113,8 +116,26 @@ func (c *covConn) ExecContext(_ context.Context, q string, args []driver.NamedVa
 		return driver.RowsAffected(1), nil
 	case strings.Contains(q, "INSERT IGNORE INTO mq_consumed_events"):
 		key := args[0].Value.(string) + ":" + args[1].Value.(string)
+		if c.st.consumed[key] {
+			return driver.RowsAffected(0), nil
+		}
 		c.st.consumed[key] = true
 		return driver.RowsAffected(1), nil
+	case strings.Contains(q, "DELETE FROM mq_consumed_events"):
+		key := args[0].Value.(string) + ":" + args[1].Value.(string)
+		delete(c.st.consumed, key)
+		return driver.RowsAffected(1), nil
+	case strings.Contains(q, "UPDATE outbox_events SET next_attempt_at=? WHERE id=? AND status='pending'"):
+		nextAt := args[0].Value.(int64)
+		id := args[1].Value.(int64)
+		now := args[2].Value.(int64)
+		for _, r := range c.st.outbox {
+			if r.id == id && r.status == "pending" && r.nextAttempt <= now {
+				r.nextAttempt = nextAt
+				return driver.RowsAffected(1), nil
+			}
+		}
+		return driver.RowsAffected(0), nil
 	case strings.Contains(q, "UPDATE outbox_events SET status='dispatched'"):
 		id := args[1].Value.(int64)
 		for _, r := range c.st.outbox {
@@ -160,8 +181,8 @@ func TestInMemoryTransport_RoutingAndDLQ(t *testing.T) {
 	if err := tr.Publish(context.Background(), Message{EventID: "e1", Topic: TopicRewardBatch}); err != nil {
 		t.Fatalf("publish handled: %v", err)
 	}
-	if err := tr.Publish(context.Background(), Message{EventID: "e2", Topic: "unhandled.topic"}); err != nil {
-		t.Fatalf("publish unhandled should be nil: %v", err)
+	if err := tr.Publish(context.Background(), Message{EventID: "e2", Topic: "unhandled.topic"}); !errors.Is(err, ErrNoTopicHandler) {
+		t.Fatalf("publish unhandled should return ErrNoTopicHandler, got: %v", err)
 	}
 	if err := tr.Publish(context.Background(), Message{EventID: "e3", Topic: TopicRewardBatch + ".dlq"}); err != nil {
 		t.Fatalf("publish dlq: %v", err)
@@ -354,4 +375,38 @@ func TestKafkaConsumerGroup_RetryAndDLQ(t *testing.T) {
 	if stats.dlq.Load() != 1 || len(dlqTr.DLQ) != 1 || dlqTr.DLQ[0].Topic != TopicRemediationBatch+".dlq" || dlqTr.DLQ[0].EventID != "key-dlq" {
 		t.Fatalf("expected DLQ routing for key-dlq, got stats=%d dlq=%+v", stats.dlq.Load(), dlqTr.DLQ)
 	}
+
+	// deliverUntilHandled retries failed message without skipping offset when DLQ initially fails.
+	var dlqCalls atomic.Int32
+	flakyDLQ := &flakyTransport{
+		fn: func(_ context.Context, _ Message) error {
+			if dlqCalls.Add(1) == 1 {
+				return errors.New("dlq_unavailable")
+			}
+			return nil
+		},
+	}
+	cgFlaky := &KafkaConsumerGroup{
+		dlq:   flakyDLQ,
+		db:    db,
+		group: "grp1",
+		topic: TopicRemediationBatch,
+		stats: stats,
+		handler: func(_ context.Context, _ Message) error {
+			return errors.New("always_fail")
+		},
+	}
+	if !cgFlaky.deliverUntilHandled(context.Background(), kafka.Message{Key: []byte("key-dlq-flaky"), Value: []byte(`{}`)}, 5*time.Millisecond) {
+		t.Fatalf("expected deliverUntilHandled to succeed once DLQ recovers")
+	}
+	if dlqCalls.Load() != 2 {
+		t.Fatalf("expected 2 DLQ attempts before committing, got %d", dlqCalls.Load())
+	}
 }
+
+type flakyTransport struct {
+	fn func(context.Context, Message) error
+}
+
+func (f *flakyTransport) Publish(ctx context.Context, msg Message) error { return f.fn(ctx, msg) }
+func (f *flakyTransport) Close() error                                   { return nil }

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"miniverse/backend/internal/aigateway"
 	"miniverse/backend/internal/gamebackend"
 	"miniverse/backend/internal/mcp"
 	"net/http"
@@ -54,6 +56,23 @@ func (s *Service) newMCPServer() *mcp.Server {
 		// Only admin and operator may propose pending changes; reviewer and support cannot.
 		return gm.Role == "admin" || gm.Role == "operator"
 	})
+	srv.SetResourceFilter(func(ctx context.Context, res mcp.ResourceSpec) bool {
+		gm, ok := mcpGMFromCtx(ctx)
+		if !ok {
+			return false
+		}
+		if res.URI == "miniverse://health/snapshot" {
+			return gm.Role == "admin"
+		}
+		return true
+	})
+	srv.SetErrorSanitizer(func(err error) string {
+		var p gamebackend.Problem
+		if errors.As(err, &p) {
+			return p.Code
+		}
+		return "internal_error"
+	})
 	s.registerReadMCPTools(srv)
 	s.registerRemediationMCPTools(srv)
 	s.registerWriteMCPTools(srv)
@@ -87,11 +106,55 @@ func (s *Service) registerReadMCPTools(srv *mcp.Server) {
 			if _, err := s.Backend.AuthorizeGMGame(ctx, gm, b.GameID, "read"); err != nil {
 				return nil, err
 			}
+			if s.Realtime == nil {
+				return map[string]any{"enabled": false, "rooms": []any{}, "instances": []any{}}, nil
+			}
+			snap := s.Realtime.InspectRealtime(ctx, strings.TrimSpace(b.GameID))
+			if gm.Role == "admin" {
+				return snap, nil
+			}
+			return sanitizeRealtimeSnapshotForNonAdmin(snap), nil
 		}
 		if s.Realtime == nil {
 			return map[string]any{"enabled": false, "rooms": []any{}, "instances": []any{}}, nil
 		}
-		return s.Realtime.InspectRealtime(ctx, strings.TrimSpace(b.GameID)), nil
+		snap := s.Realtime.InspectRealtime(ctx, "")
+		if gm.Role == "admin" {
+			return snap, nil
+		}
+		rows, err := s.Backend.QueryRowsGeneric(ctx, "SELECT game_id FROM gm_access WHERE admin_id=?", gm.ID)
+		if err != nil {
+			return nil, err
+		}
+		allowed := make(map[string]bool, len(rows))
+		for _, row := range rows {
+			if gid := strings.TrimSpace(fmt.Sprint(row["game_id"])); gid != "" {
+				allowed[gid] = true
+			}
+		}
+		if len(allowed) == 0 {
+			return nil, gamebackend.Bad(403, "game_forbidden")
+		}
+		filtered := make([]any, 0)
+		switch rooms := snap["rooms"].(type) {
+		case []map[string]any:
+			for _, rm := range rooms {
+				if gid, _ := rm["game_id"].(string); allowed[gid] {
+					filtered = append(filtered, rm)
+				}
+			}
+		case []any:
+			for _, item := range rooms {
+				if rm, ok := item.(map[string]any); ok {
+					if gid, _ := rm["game_id"].(string); allowed[gid] {
+						filtered = append(filtered, rm)
+					}
+				}
+			}
+		}
+		out := sanitizeRealtimeSnapshotForNonAdmin(snap)
+		out["rooms"] = filtered
+		return out, nil
 	})
 
 	srv.RegisterTool(mcp.ToolSpec{
@@ -119,6 +182,9 @@ func (s *Service) registerReadMCPTools(srv *mcp.Server) {
 			if _, err := s.Backend.AuthorizeGMGame(ctx, gm, b.GameID, "read"); err != nil {
 				return nil, err
 			}
+		}
+		if gm.Role != "admin" {
+			return nil, gamebackend.Bad(403, "admin_required_for_global_health")
 		}
 		return s.Backend.InspectServiceHealth(ctx), nil
 	})
@@ -441,7 +507,7 @@ func (s *Service) registerReadMCPTools(srv *mcp.Server) {
 		if _, err := s.Backend.AuthorizeGMGame(ctx, gm, b.GameID, "read"); err != nil {
 			return nil, err
 		}
-		outboxStats, err := s.Backend.QueryRowsGeneric(ctx, "SELECT status,COUNT(*) AS cnt FROM outbox_events GROUP BY status")
+		outboxStats, err := s.Backend.QueryRowsGeneric(ctx, "SELECT status,COUNT(*) AS cnt FROM outbox_events WHERE partition_key=? GROUP BY status", b.GameID)
 		if err != nil {
 			return nil, err
 		}
@@ -676,6 +742,9 @@ func (s *Service) registerRemediationMCPTools(srv *mcp.Server) {
 		if b.DryRunSummary == nil || b.DryRunSummary.TotalPlayers <= 0 {
 			return nil, gamebackend.Bad(400, "dry_run_required")
 		}
+		if ok, reason := aigateway.CheckToolPolicy("propose_remediation_batch", args); !ok {
+			return nil, gamebackend.Bad(400, reason)
+		}
 		reason, err := sanitizeAIReason("[AI-MCP]", b.Reason)
 		if err != nil {
 			return nil, err
@@ -721,7 +790,7 @@ func (s *Service) registerWriteMCPTools(srv *mcp.Server) {
 				"game_id":    map[string]any{"type": "string"},
 				"player_id":  map[string]any{"type": "string"},
 				"item":       map[string]any{"type": "string"},
-				"amount":     map[string]any{"type": "integer", "minimum": 1, "maximum": 1000000},
+				"amount":     map[string]any{"type": "integer", "minimum": 1, "maximum": aigateway.MaxAIRecordRewardAmount},
 				"reason":     map[string]any{"type": "string", "minLength": 3, "maxLength": 240},
 				"request_id": map[string]any{"type": "string"},
 			},
@@ -745,6 +814,9 @@ func (s *Service) registerWriteMCPTools(srv *mcp.Server) {
 		authGM, err := s.Backend.AuthorizeGMGame(ctx, gm, b.GameID, "write")
 		if err != nil {
 			return nil, err
+		}
+		if ok, reason := aigateway.CheckToolPolicy("propose_reward_compensation", args); !ok {
+			return nil, gamebackend.Bad(400, reason)
 		}
 		reason, err := sanitizeAIReason("[AI-MCP]", b.Reason)
 		if err != nil {
@@ -850,6 +922,9 @@ func (s *Service) registerWriteMCPTools(srv *mcp.Server) {
 		if err != nil {
 			return nil, err
 		}
+		if ok, reason := aigateway.CheckToolPolicy("propose_player_freeze", args); !ok {
+			return nil, gamebackend.Bad(400, reason)
+		}
 		reason, err := sanitizeAIReason("[AI-MCP]", b.Reason)
 		if err != nil {
 			return nil, err
@@ -901,6 +976,37 @@ func (s *Service) registerWriteMCPTools(srv *mcp.Server) {
 		if err != nil {
 			return nil, err
 		}
+		if ok, reason := aigateway.CheckToolPolicy("propose_instance_drain", args); !ok {
+			return nil, gamebackend.Bad(400, reason)
+		}
+		instID := strings.TrimSpace(b.InstanceID)
+		if s.Realtime != nil {
+			snap := s.Realtime.InspectRealtime(ctx, "")
+			known := false
+			if selfID, _ := snap["instance_id"].(string); selfID != "" && selfID == instID {
+				known = true
+			}
+			if !known {
+				if rawInsts, hasList := snap["instances"]; hasList {
+					if instJSON, mErr := json.Marshal(rawInsts); mErr == nil {
+						var insts []struct {
+							InstanceID string `json:"instance_id"`
+						}
+						if json.Unmarshal(instJSON, &insts) == nil {
+							for _, inst := range insts {
+								if inst.InstanceID == instID {
+									known = true
+									break
+								}
+							}
+						}
+					}
+					if !known {
+						return nil, gamebackend.Bad(404, "realtime_instance_not_found")
+					}
+				}
+			}
+		}
 		reason, err := sanitizeAIReason("[AI-MCP]", b.Reason)
 		if err != nil {
 			return nil, err
@@ -910,7 +1016,7 @@ func (s *Service) registerWriteMCPTools(srv *mcp.Server) {
 			reqID = "mcp-drain-" + gamebackend.RandomHex()[:16]
 		}
 		payload, _ := json.Marshal(map[string]string{
-			"instance_id": strings.TrimSpace(b.InstanceID),
+			"instance_id": instID,
 			"reason":      reason,
 		})
 		createdID, err := s.Backend.CreateGMRequest(ctx, authGM, reqID, "instance_drain", reason, payload)
@@ -1011,4 +1117,30 @@ func (s *Service) mcpRoutes(m *http.ServeMux) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(resp)
 	})
+}
+
+func sanitizeRealtimeSnapshotForNonAdmin(snap map[string]any) map[string]any {
+	out := make(map[string]any, len(snap))
+	for k, v := range snap {
+		out[k] = v
+	}
+	rawInsts, ok := snap["instances"]
+	if !ok || rawInsts == nil {
+		return out
+	}
+	b, err := json.Marshal(rawInsts)
+	if err != nil {
+		delete(out, "instances")
+		return out
+	}
+	var instMaps []map[string]any
+	if err := json.Unmarshal(b, &instMaps); err != nil {
+		delete(out, "instances")
+		return out
+	}
+	for _, im := range instMaps {
+		delete(im, "internal_url")
+	}
+	out["instances"] = instMaps
+	return out
 }

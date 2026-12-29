@@ -46,7 +46,11 @@ func (s *Service) resolveRemediationPlayers(ctx context.Context, gameID, cohortI
 		return nil, "", err
 	}
 	var summaryMap map[string]any
-	_ = json.Unmarshal(summaryRaw, &summaryMap)
+	if len(summaryRaw) > 0 {
+		if err := json.Unmarshal(summaryRaw, &summaryMap); err != nil {
+			return nil, "", err
+		}
+	}
 	csvChecksum, _ := summaryMap["csv_checksum"].(string)
 
 	tierFilter := map[int]bool{}
@@ -249,7 +253,10 @@ func simulateSaveRollbackAction(ctx context.Context, db *sql.DB, gameID, pid str
 	}
 	var histDeleted bool
 	hErr := db.QueryRowContext(ctx, "SELECT deleted FROM save_history WHERE game_id=? AND player_id=? AND slot=? AND revision=?", gameID, pid, slot, target).Scan(&histDeleted)
-	if hErr != nil || histDeleted {
+	if hErr != nil && !errors.Is(hErr, sql.ErrNoRows) {
+		return hErr
+	}
+	if errors.Is(hErr, sql.ErrNoRows) || histDeleted {
 		diff.Outcome = "manual_review"
 		diff.Reasons = append(diff.Reasons, fmt.Sprintf("save_history_missing:%s@%d", slot, target))
 		return nil

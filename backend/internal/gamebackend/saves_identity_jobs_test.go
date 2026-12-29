@@ -217,6 +217,12 @@ func (c *sijConn) QueryContext(_ context.Context, q string, args []driver.NamedV
 		return &sijRows{cols: []string{"game_id", "epoch", "scene_id", "quest_stage", "updated_at"}, rows: [][]driver.Value{{"", int64(1), "", "", int64(100)}}}, nil
 	case strings.Contains(q, "FROM companion_state"):
 		return &sijRows{cols: []string{"game_id", "context_json"}}, nil
+	case strings.Contains(q, "SELECT state FROM batch_grant_jobs WHERE id=?"):
+		jid := args[0].Value.(string)
+		if j, ok := c.f.batchJobs[jid]; ok && j != nil {
+			return &sijRows{cols: []string{"state"}, rows: [][]driver.Value{{j.state}}}, nil
+		}
+		return &sijRows{cols: []string{"state"}}, nil
 	default:
 		return nil, errors.New("unexpected query: " + q)
 	}

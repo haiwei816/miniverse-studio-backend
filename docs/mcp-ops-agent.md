@@ -19,10 +19,11 @@ MiniVerse Studio Backend 内置符合 **MCP JSON-RPC 2.0**（`protocolVersion: "
   AI Ops Agent (POST /gm/games/{game}/ops-agent/diagnose) / 外部 MCP 客户端
       │
       ├──► MCP Server (POST /gm/mcp 或 stdio cmd/mcp 桥接)
-      │       ├─ 只读诊断与模拟工具 x12（inspect_service_health, inspect_realtime_rooms,
+      │       ├─ 只读诊断与模拟工具 x14（inspect_service_health, inspect_realtime_rooms,
       │       │     diagnose_player, inspect_player_summary, search_runbook, query_ops_logs,
-      │       │     trace_request, explain_reward_issue, query_audit_trail,
-      │       │     inspect_mq_and_jobs, analyze_anomaly_cohort, dry_run_remediation）
+      │       │     trace_request, explain_reward_issue, query_telemetry_summary,
+      │       │     list_player_feedback, query_audit_trail, inspect_mq_and_jobs,
+      │       │     analyze_anomaly_cohort, dry_run_remediation）
       │       ├─ 受控提案工具 x5（propose_reward_compensation, propose_activity_stop,
       │       │                   propose_player_freeze, propose_instance_drain,
       │       │                   propose_remediation_batch）
@@ -49,7 +50,7 @@ MiniVerse Studio Backend 内置符合 **MCP JSON-RPC 2.0**（`protocolVersion: "
 
 ## 3. MCP 工具与资源清单
 
-### 3.1 工具列表（17 个）
+### 3.1 工具列表（19 个）
 
 | 工具名 | 权限类别 | 说明与主要关联表 |
 | --- | --- | --- |
@@ -61,6 +62,8 @@ MiniVerse Studio Backend 内置符合 **MCP JSON-RPC 2.0**（`protocolVersion: "
 | `query_ops_logs` | ReadOnly | 按 `game_id`、`player_id`、`request_id`、`error_code`、`category`、`since` 检索 `ops_events`（限制最多 100 条） |
 | `trace_request` | ReadOnly | 根据 `X-Request-ID` 横向关联同游戏下的 `ops_events` 与 `audits` 操作记录 |
 | `explain_reward_issue` | ReadOnly | 专项诊断“完成活动未收到道具”：串查活动开放窗、`client_allowed`、事件上报、`activity_progress`、`grants`、`mail`（未领/过期/已删/已领）与 `inventory_ledger` |
+| `query_telemetry_summary` | ReadOnly | 按游戏、客户端版本与时间窗查询 Steam/SDK 行为埋点汇总、DAU 与对局退局率漏斗（`match_start`/`match_end`） |
+| `list_player_feedback` | ReadOnly | 按游戏、分类（`bug`/`balance`/`suggestion`/`other`）、状态与客户端版本检索玩家内嵌反馈列表 |
 | `query_audit_trail` | ReadOnly | 查询指定游戏最近的 `audits` 审计记录与 `gm_requests` 审批工单 |
 | `inspect_mq_and_jobs` | ReadOnly | 查询 Transactional Outbox 事件积压/DLQ 状态与 `batch_grant_jobs` / `remediation_jobs` 异步任务进度 |
 | `analyze_anomaly_cohort` | ReadOnly | 面向线上异常事故按活动/道具/时间窗圈选受影响玩家群体并分为 Tier 1/2/3（仅落库 cohort 供后续试算与绑定） |

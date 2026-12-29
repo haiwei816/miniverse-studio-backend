@@ -115,8 +115,30 @@ func (s *Service) validatePayload(ctx context.Context, g, kind string, raw json.
 		if e := json.Unmarshal(raw, &b); e != nil || b.Amount < 1 || b.Amount > 1000000 {
 			return bad(400, "invalid_reward_request")
 		}
-		if !b.BroadcastAll && (len(b.Players) < 1 || len(b.Players) > 50000) {
-			return bad(400, "invalid_reward_request")
+		if !b.BroadcastAll {
+			if len(b.Players) < 1 || len(b.Players) > 50000 {
+				return bad(400, "invalid_reward_request")
+			}
+			seen := make(map[string]struct{}, len(b.Players))
+			unique := make([]string, 0, len(b.Players))
+			for _, p := range b.Players {
+				trimmed := strings.TrimSpace(p)
+				if trimmed == "" || len(trimmed) > 64 {
+					return bad(400, "unknown_player")
+				}
+				if _, ok := seen[trimmed]; ok {
+					continue
+				}
+				seen[trimmed] = struct{}{}
+				unique = append(unique, trimmed)
+			}
+			validPlayers, e := s.filterExistingProfiles(ctx, g, unique)
+			if e != nil {
+				return e
+			}
+			if len(validPlayers) != len(unique) {
+				return bad(400, "unknown_player")
+			}
 		}
 		var n int
 		if e := s.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM items WHERE game_id=? AND id=?", g, b.Item).Scan(&n); e != nil {
@@ -318,7 +340,9 @@ func (s *Service) operationsRoutes(m *http.ServeMux) {
 			}
 			var approvedKind string
 			var approvedRaw []byte
+			var alreadyExecuted bool
 			e = s.transaction(r.Context(), func(tx *sql.Tx) error {
+				alreadyExecuted = false
 				var creator, state, kind string
 				var raw []byte
 				id := r.PathValue("request")
@@ -331,6 +355,7 @@ func (s *Service) operationsRoutes(m *http.ServeMux) {
 					return bad(403, "self_approval_forbidden")
 				}
 				if state == "executed" && action == "approve" {
+					alreadyExecuted = true
 					return nil
 				}
 				if state != "pending" {
@@ -418,6 +443,22 @@ func (s *Service) operationsRoutes(m *http.ServeMux) {
 						if e := json.Unmarshal(raw, &v); e != nil {
 							return e
 						}
+						if !v.BroadcastAll {
+							seen := make(map[string]struct{}, len(v.Players))
+							dedup := make([]string, 0, len(v.Players))
+							for _, p := range v.Players {
+								trimmed := strings.TrimSpace(p)
+								if trimmed == "" {
+									continue
+								}
+								if _, ok := seen[trimmed]; ok {
+									continue
+								}
+								seen[trimmed] = struct{}{}
+								dedup = append(dedup, trimmed)
+							}
+							v.Players = dedup
+						}
 						jobID := "job-" + random()[:16]
 						now := time.Now().Unix()
 						if _, e := tx.ExecContext(r.Context(),
@@ -451,7 +492,7 @@ func (s *Service) operationsRoutes(m *http.ServeMux) {
 				}
 				return audit(r, tx, a, "request_"+action, b.Reason, map[string]string{"request_id": id, "kind": kind})
 			})
-			if e == nil && action == "approve" {
+			if e == nil && action == "approve" && !alreadyExecuted {
 				switch approvedKind {
 				case "activity", "activity_stop":
 					s.InvalidateActivitiesCache(a.Game)

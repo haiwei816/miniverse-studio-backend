@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -19,7 +20,10 @@ const (
 	TopicRemediationBatch = "miniverse.remediation.batch"
 	TopicOpsEvents        = "miniverse.ops.events"
 	maxRelayAttempts      = 5
+	outboxClaimLeaseSec   = int64(30)
 )
+
+var ErrNoTopicHandler = errors.New("no_in_memory_handler_for_topic")
 
 // Message represents a queued domain event.
 type Message struct {
@@ -120,7 +124,7 @@ func (m *InMemoryTransport) Publish(ctx context.Context, msg Message) error {
 	fn := m.handlers[msg.Topic]
 	m.mu.Unlock()
 	if fn == nil {
-		return nil
+		return fmt.Errorf("%w: %s", ErrNoTopicHandler, msg.Topic)
 	}
 	return fn(ctx, msg)
 }
@@ -214,7 +218,7 @@ type outboxRow struct {
 	attempts int
 }
 
-// FlushOnce dispatches up to 32 ready outbox records.
+// FlushOnce dispatches up to 32 ready outbox records with atomic per-row lease claims.
 func (r *OutboxRelay) FlushOnce(ctx context.Context) int {
 	if r == nil || r.db == nil || r.transport == nil {
 		return 0
@@ -225,22 +229,43 @@ func (r *OutboxRelay) FlushOnce(ctx context.Context) int {
 		"SELECT id,event_id,topic,partition_key,payload,attempts FROM outbox_events WHERE status='pending' AND next_attempt_at<=? ORDER BY id ASC LIMIT 32",
 		now,
 	)
-	cancel()
 	if err != nil {
+		cancel()
 		return 0
 	}
 	var batch []outboxRow
 	for rows.Next() {
 		var row outboxRow
 		if err := rows.Scan(&row.id, &row.eventID, &row.topic, &row.key, &row.payload, &row.attempts); err != nil {
+			slog.Warn("outbox_scan_failed", "error", err)
 			continue
 		}
 		batch = append(batch, row)
 	}
+	if err := rows.Err(); err != nil {
+		slog.Warn("outbox_rows_error", "error", err)
+	}
 	rows.Close()
+	cancel()
 
 	dispatched := 0
 	for _, row := range batch {
+		// Atomically claim a temporary lease on the pending row so peer replicas skip it.
+		claimNow := time.Now().Unix()
+		cCtx, cCancel := context.WithTimeout(ctx, 2*time.Second)
+		claimRes, claimErr := r.db.ExecContext(cCtx,
+			"UPDATE outbox_events SET next_attempt_at=? WHERE id=? AND status='pending' AND next_attempt_at<=?",
+			claimNow+outboxClaimLeaseSec, row.id, claimNow,
+		)
+		cCancel()
+		if claimErr != nil {
+			slog.Warn("outbox_claim_failed", "event_id", row.eventID, "error", claimErr)
+			continue
+		}
+		if claimed, aErr := claimRes.RowsAffected(); aErr == nil && claimed == 0 {
+			continue
+		}
+
 		pubCtx, pCancel := context.WithTimeout(ctx, 3*time.Second)
 		err := r.transport.Publish(pubCtx, Message{
 			EventID: row.eventID,
@@ -251,10 +276,13 @@ func (r *OutboxRelay) FlushOnce(ctx context.Context) int {
 		pCancel()
 		uCtx, uCancel := context.WithTimeout(ctx, 2*time.Second)
 		if err == nil {
-			_, _ = r.db.ExecContext(uCtx, "UPDATE outbox_events SET status='dispatched',dispatched_at=? WHERE id=?", time.Now().Unix(), row.id)
-			dispatched++
-			if r.stats != nil {
-				r.stats.RecordOutboxDispatched(1)
+			if _, uErr := r.db.ExecContext(uCtx, "UPDATE outbox_events SET status='dispatched',dispatched_at=? WHERE id=?", time.Now().Unix(), row.id); uErr != nil {
+				slog.Error("outbox_mark_dispatched_failed", "event_id", row.eventID, "error", uErr)
+			} else {
+				dispatched++
+				if r.stats != nil {
+					r.stats.RecordOutboxDispatched(1)
+				}
 			}
 		} else {
 			nextAttempt := row.attempts + 1
@@ -263,22 +291,34 @@ func (r *OutboxRelay) FlushOnce(ctx context.Context) int {
 				errMsg = errMsg[:500]
 			}
 			if nextAttempt >= maxRelayAttempts {
-				_, _ = r.db.ExecContext(uCtx, "UPDATE outbox_events SET status='dlq',attempts=?,last_error=? WHERE id=?", nextAttempt, errMsg, row.id)
 				dlqCtx, dCancel := context.WithTimeout(ctx, 2*time.Second)
-				_ = r.transport.Publish(dlqCtx, Message{
+				dlqErr := r.transport.Publish(dlqCtx, Message{
 					EventID: row.eventID,
 					Topic:   row.topic + ".dlq",
 					Key:     row.key,
 					Payload: row.payload,
 				})
 				dCancel()
-				if r.stats != nil {
-					r.stats.RecordOutboxDLQ()
+				if dlqErr == nil {
+					if _, uErr := r.db.ExecContext(uCtx, "UPDATE outbox_events SET status='dlq',attempts=?,last_error=? WHERE id=?", nextAttempt, errMsg, row.id); uErr != nil {
+						slog.Error("outbox_mark_dlq_failed", "event_id", row.eventID, "error", uErr)
+					}
+					if r.stats != nil {
+						r.stats.RecordOutboxDLQ()
+					}
+					slog.Error("outbox_routed_to_dlq", "event_id", row.eventID, "topic", row.topic, "error", errMsg)
+				} else {
+					backoffSec := int64(1 << min(nextAttempt, 5))
+					if _, uErr := r.db.ExecContext(uCtx, "UPDATE outbox_events SET attempts=?,next_attempt_at=?,last_error=? WHERE id=?", nextAttempt, time.Now().Unix()+backoffSec, errMsg, row.id); uErr != nil {
+						slog.Error("outbox_update_backoff_failed", "event_id", row.eventID, "error", uErr)
+					}
+					slog.Error("outbox_dlq_publish_failed_retrying", "event_id", row.eventID, "topic", row.topic, "error", dlqErr)
 				}
-				slog.Error("outbox_routed_to_dlq", "event_id", row.eventID, "topic", row.topic, "error", errMsg)
 			} else {
 				backoffSec := int64(1 << min(nextAttempt, 5))
-				_, _ = r.db.ExecContext(uCtx, "UPDATE outbox_events SET attempts=?,next_attempt_at=?,last_error=? WHERE id=?", nextAttempt, time.Now().Unix()+backoffSec, errMsg, row.id)
+				if _, uErr := r.db.ExecContext(uCtx, "UPDATE outbox_events SET attempts=?,next_attempt_at=?,last_error=? WHERE id=?", nextAttempt, time.Now().Unix()+backoffSec, errMsg, row.id); uErr != nil {
+					slog.Error("outbox_update_backoff_failed", "event_id", row.eventID, "error", uErr)
+				}
 			}
 		}
 		uCancel()

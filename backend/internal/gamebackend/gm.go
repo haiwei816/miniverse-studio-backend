@@ -419,14 +419,23 @@ func (s *Service) applyPlayerBanTx(ctx context.Context, tx *sql.Tx, a GM, player
 	if _, e := tx.ExecContext(ctx, "INSERT INTO player_bans(game_id,player_id,reason,banned_by,banned_at,expires_at) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE reason=VALUES(reason),banned_by=VALUES(banned_by),banned_at=VALUES(banned_at),expires_at=VALUES(expires_at)", a.Game, player, reason, a.ID, now, exp); e != nil {
 		return e
 	}
-	if _, e := tx.ExecContext(ctx, "DELETE FROM game_sessions WHERE player_id=?", player); e != nil {
-		return e
-	}
-	if _, e := tx.ExecContext(ctx, "DELETE FROM launch_grants WHERE player_id=?", player); e != nil {
-		return e
-	}
-	if _, e := tx.ExecContext(ctx, "DELETE FROM sessions WHERE player_id=?", player); e != nil {
-		return e
+	if a.Game == "" || a.Game == "*" {
+		if _, e := tx.ExecContext(ctx, "DELETE FROM game_sessions WHERE player_id=?", player); e != nil {
+			return e
+		}
+		if _, e := tx.ExecContext(ctx, "DELETE FROM launch_grants WHERE player_id=?", player); e != nil {
+			return e
+		}
+		if _, e := tx.ExecContext(ctx, "DELETE FROM sessions WHERE player_id=?", player); e != nil {
+			return e
+		}
+	} else {
+		if _, e := tx.ExecContext(ctx, "DELETE FROM game_sessions WHERE player_id=? AND game_id=?", player, a.Game); e != nil {
+			return e
+		}
+		if _, e := tx.ExecContext(ctx, "DELETE FROM launch_grants WHERE player_id=? AND game_id=?", player, a.Game); e != nil {
+			return e
+		}
 	}
 	details := map[string]any{"player_id": player}
 	if expiresAt != nil {

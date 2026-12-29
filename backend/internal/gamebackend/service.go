@@ -54,6 +54,9 @@ type rateState struct {
 	companionLimits    map[string]bucket
 	nextCompanionSweep time.Time
 	companionActive    chan struct{}
+	eventMu            sync.Mutex
+	eventLimits        map[string]bucket
+	nextEventSweep     time.Time
 	redisRateLimiter   *resilience.TwoTierLimiter
 }
 
@@ -579,7 +582,7 @@ func (s *Service) checkPlayerBanWith(ctx context.Context, q rowQuerier, game, pl
 	if game != "" {
 		err = q.QueryRowContext(ctx, "SELECT COUNT(*) FROM player_bans WHERE player_id=? AND (game_id='' OR game_id=?) AND (expires_at IS NULL OR expires_at>?)", player, game, now).Scan(&n)
 	} else {
-		err = q.QueryRowContext(ctx, "SELECT COUNT(*) FROM player_bans WHERE player_id=? AND (expires_at IS NULL OR expires_at>?)", player, now).Scan(&n)
+		err = q.QueryRowContext(ctx, "SELECT COUNT(*) FROM player_bans WHERE player_id=? AND game_id='' AND (expires_at IS NULL OR expires_at>?)", player, now).Scan(&n)
 	}
 	if err != nil {
 		return err
@@ -635,7 +638,7 @@ func (s *Service) scope(r *http.Request) (string, string, error) {
 	if e != nil {
 		return "", "", e
 	}
-	if isGameToken {
+	if g != "" {
 		if e = s.checkPlayerBan(r.Context(), g, id); e != nil {
 			return "", "", e
 		}
@@ -713,6 +716,11 @@ func (s *Service) ValidatePlayerToken(ctx context.Context, gameID, token string)
 		}
 		if err := s.checkPlayerBan(ctx, "", playerID); err != nil {
 			return "", err
+		}
+		if gameID != "" {
+			if err := s.checkPlayerBan(ctx, gameID, playerID); err != nil {
+				return "", err
+			}
 		}
 	}
 	if gameID != "" {

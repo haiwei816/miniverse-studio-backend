@@ -67,8 +67,22 @@ func (s *Service) boardRoutes(m *http.ServeMux) {
 		if b.ID == "" || len(b.ID) > 64 || b.Season == "" || len(b.Season) > 64 || b.Starts >= b.Ends || (b.Mode != "max" && b.Mode != "min" && b.Mode != "sum") || b.Reward < 0 || b.Reward > 1000000 {
 			return nil, bad(400, "invalid_board")
 		}
-		_, e = s.DB.ExecContext(r.Context(), "INSERT IGNORE INTO boards(game_id,id,season,mode,starts_at,ends_at,frozen,settled,item,reward_amount) VALUES(?,?,?,?,?,?,FALSE,FALSE,?,?)", g, b.ID, b.Season, b.Mode, b.Starts, b.Ends, b.Item, b.Reward)
-		return b, e
+		res, e := s.DB.ExecContext(r.Context(), "INSERT IGNORE INTO boards(game_id,id,season,mode,starts_at,ends_at,frozen,settled,item,reward_amount) VALUES(?,?,?,?,?,?,FALSE,FALSE,?,?)", g, b.ID, b.Season, b.Mode, b.Starts, b.Ends, b.Item, b.Reward)
+		if e != nil {
+			return nil, e
+		}
+		if aff, aErr := res.RowsAffected(); aErr == nil && aff == 0 {
+			var curMode, curItem string
+			var curStart, curEnd, curReward int64
+			if qErr := s.DB.QueryRowContext(r.Context(), "SELECT mode,starts_at,ends_at,item,reward_amount FROM boards WHERE game_id=? AND id=? AND season=?", g, b.ID, b.Season).Scan(&curMode, &curStart, &curEnd, &curItem, &curReward); qErr != nil {
+				if !errors.Is(qErr, sql.ErrNoRows) {
+					return nil, qErr
+				}
+			} else if curMode != b.Mode || curStart != b.Starts || curEnd != b.Ends || curItem != b.Item || curReward != b.Reward {
+				return nil, bad(409, "board_already_exists")
+			}
+		}
+		return b, nil
 	})
 	s.handle(m, "POST "+base+"/scores", func(r *http.Request) (any, error) {
 		g, p, e := s.scope(r)
@@ -118,7 +132,7 @@ func (s *Service) boardRoutes(m *http.ServeMux) {
 				return nil
 			}
 			var old int64
-			e = tx.QueryRowContext(r.Context(), "SELECT score FROM scores WHERE game_id=? AND board_id=? AND season=? AND player_id=?", g, id, season, p).Scan(&old)
+			e = tx.QueryRowContext(r.Context(), "SELECT score FROM scores WHERE game_id=? AND board_id=? AND season=? AND player_id=? FOR UPDATE", g, id, season, p).Scan(&old)
 			if e != nil && e != sql.ErrNoRows {
 				return e
 			}
@@ -141,7 +155,18 @@ func (s *Service) boardRoutes(m *http.ServeMux) {
 				}
 			}
 			reached := now.UnixNano()
-			if _, e = tx.ExecContext(r.Context(), "INSERT INTO scores(game_id,board_id,season,player_id,score,reached_at) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE score=VALUES(score),reached_at=VALUES(reached_at)", g, id, season, p, next, reached); e != nil {
+			var upsertSQL string
+			insertVal := next
+			switch mode {
+			case "min":
+				upsertSQL = "INSERT INTO scores(game_id,board_id,season,player_id,score,reached_at) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE reached_at=IF(VALUES(score)<score,VALUES(reached_at),reached_at),score=LEAST(score,VALUES(score))"
+			case "sum":
+				insertVal = b.Score
+				upsertSQL = "INSERT INTO scores(game_id,board_id,season,player_id,score,reached_at) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE score=LEAST(1000000000,score+VALUES(score)),reached_at=VALUES(reached_at)"
+			default:
+				upsertSQL = "INSERT INTO scores(game_id,board_id,season,player_id,score,reached_at) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE reached_at=IF(VALUES(score)>score,VALUES(reached_at),reached_at),score=GREATEST(score,VALUES(score))"
+			}
+			if _, e = tx.ExecContext(r.Context(), upsertSQL, g, id, season, p, insertVal, reached); e != nil {
 				return e
 			}
 			finalScore = next

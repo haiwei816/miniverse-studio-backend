@@ -41,8 +41,12 @@ func (s *Service) rewardRoutes(m *http.ServeMux) {
 			if e != nil {
 				return e
 			}
+			now := time.Now()
+			if now.Unix() < a.Starts || now.Unix() >= a.Ends {
+				return bad(409, "activity_closed")
+			}
 			var n int64
-			bucket := bucketFor(a, time.Now())
+			bucket := bucketFor(a, now)
 			if e = tx.QueryRowContext(r.Context(), "SELECT progress FROM activity_progress WHERE game_id=? AND player_id=? AND activity_id=? AND version=? AND bucket=?", g, p, a.ID, a.Version, bucket).Scan(&n); e != nil || n < a.Target {
 				return bad(409, "activity_incomplete")
 			}

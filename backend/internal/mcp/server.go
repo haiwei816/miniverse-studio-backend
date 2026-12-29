@@ -63,13 +63,40 @@ type registeredResource struct {
 
 // Server dispatches MCP JSON-RPC requests and in-process tool calls.
 type Server struct {
-	name          string
-	version       string
-	toolFilter    func(ctx context.Context, tool ToolSpec) bool
-	tools         map[string]registeredTool
-	toolOrder     []string
-	resources     map[string]registeredResource
-	resourceOrder []string
+	name           string
+	version        string
+	toolFilter     func(ctx context.Context, tool ToolSpec) bool
+	resourceFilter func(ctx context.Context, res ResourceSpec) bool
+	errorSanitizer func(err error) string
+	tools          map[string]registeredTool
+	toolOrder      []string
+	resources      map[string]registeredResource
+	resourceOrder  []string
+}
+
+func (s *Server) SetResourceFilter(fn func(ctx context.Context, res ResourceSpec) bool) {
+	s.resourceFilter = fn
+}
+
+func (s *Server) SetErrorSanitizer(fn func(err error) string) {
+	s.errorSanitizer = fn
+}
+
+func (s *Server) resourceAllowed(ctx context.Context, spec ResourceSpec) bool {
+	if s.resourceFilter != nil {
+		return s.resourceFilter(ctx, spec)
+	}
+	return s.allowed(ctx, ToolSpec{Name: "resource:" + spec.URI, ReadOnly: true})
+}
+
+func (s *Server) formatError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if s.errorSanitizer != nil {
+		return s.errorSanitizer(err)
+	}
+	return err.Error()
 }
 
 // NewServer constructs an MCP server with an optional per-request visibility/authorization filter.
@@ -161,7 +188,7 @@ func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage
 	}
 	res, err := rt.handler(ctx, args)
 	if err != nil {
-		payload := map[string]any{"error": err.Error()}
+		payload := map[string]any{"error": s.formatError(err)}
 		raw, _ := json.Marshal(payload)
 		return string(raw), payload, true, nil
 	}
@@ -170,16 +197,19 @@ func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage
 		return "", nil, false, &RPCError{Code: -32603, Message: "failed to encode tool response"}
 	}
 	text := string(raw)
+	structured := res
 	if len(text) > maxToolTextLen {
 		preview := truncateUTF8(text, maxToolTextLen-256)
-		truncated, _ := json.Marshal(map[string]any{
+		truncatedPayload := map[string]any{
 			"truncated": true,
 			"total_len": len(text),
 			"preview":   preview,
-		})
+		}
+		truncated, _ := json.Marshal(truncatedPayload)
 		text = string(truncated)
+		structured = truncatedPayload
 	}
-	return text, res, false, nil
+	return text, structured, false, nil
 }
 
 func truncateUTF8(s string, maxBytes int) string {
@@ -288,7 +318,10 @@ func (s *Server) HandleRequest(ctx context.Context, raw []byte) ([]byte, bool) {
 	case "resources/list":
 		resources := make([]ResourceSpec, 0, len(s.resourceOrder))
 		for _, uri := range s.resourceOrder {
-			resources = append(resources, s.resources[uri].spec)
+			spec := s.resources[uri].spec
+			if s.resourceAllowed(ctx, spec) {
+				resources = append(resources, spec)
+			}
 		}
 		reply.Result = map[string]any{"resources": resources}
 	case "resources/read":
@@ -300,13 +333,13 @@ func (s *Server) HandleRequest(ctx context.Context, raw []byte) ([]byte, bool) {
 			break
 		}
 		rr, exists := s.resources[params.URI]
-		if !exists {
-			reply.Error = &RPCError{Code: -32002, Message: "resource not found: " + params.URI}
+		if !exists || !s.resourceAllowed(ctx, rr.spec) {
+			reply.Error = &RPCError{Code: -32002, Message: "resource not found or unauthorized: " + params.URI}
 			break
 		}
 		text, err := rr.handler(ctx)
 		if err != nil {
-			reply.Error = &RPCError{Code: -32603, Message: err.Error()}
+			reply.Error = &RPCError{Code: -32603, Message: s.formatError(err)}
 			break
 		}
 		reply.Result = map[string]any{

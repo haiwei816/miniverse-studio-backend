@@ -113,28 +113,29 @@ func (s *Service) preflightActivity(ctx context.Context, gameID string, a Activi
 		"SELECT a.id,a.config,i.id FROM activities a JOIN items i ON i.game_id=a.game_id AND i.required_activity_id=? WHERE a.game_id=? AND a.active=TRUE AND a.id<>?",
 		a.ID, gameID, a.ID,
 	)
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var otherID, gatedItem string
-			var otherRaw []byte
-			if sErr := rows.Scan(&otherID, &otherRaw, &gatedItem); sErr != nil {
-				return nil, sErr
-			}
-			other, rErr := readActivity(otherRaw)
-			if rErr == nil && other.Item == gatedItem && other.Amount > 0 && other.Starts < a.Starts {
-				conflicts = append(conflicts, map[string]any{
-					"code":                    "distributor_starts_before_gated_activity",
-					"distributor_activity_id": otherID,
-					"item":                    gatedItem,
-					"distributor_starts_at":   other.Starts,
-					"required_starts_at":      a.Starts,
-				})
-			}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var otherID, gatedItem string
+		var otherRaw []byte
+		if sErr := rows.Scan(&otherID, &otherRaw, &gatedItem); sErr != nil {
+			return nil, sErr
 		}
-		if rErr := rows.Err(); rErr != nil {
-			return nil, rErr
+		other, rErr := readActivity(otherRaw)
+		if rErr == nil && other.Item == gatedItem && other.Amount > 0 && other.Starts < a.Starts {
+			conflicts = append(conflicts, map[string]any{
+				"code":                    "distributor_starts_before_gated_activity",
+				"distributor_activity_id": otherID,
+				"item":                    gatedItem,
+				"distributor_starts_at":   other.Starts,
+				"required_starts_at":      a.Starts,
+			})
 		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return nil, rErr
 	}
 	return conflicts, nil
 }
@@ -285,7 +286,7 @@ func (s *Service) plannerRoutes(m *http.ServeMux) {
 		if strings.Contains(b.Brief, "对局") || strings.Contains(b.Brief, "卡牌") {
 			event = "match_completed"
 		}
-		v := Activity{ID: "ai-" + id[:12], Version: 1, Kind: kind, Event: event, Target: target, Starts: time.Now().Unix() - 1, Ends: time.Now().Add(7 * 24 * time.Hour).Unix(), ClientAllowed: true, Item: item, Amount: reward}
+		v := Activity{ID: "ai-" + id[:12], Version: 1, Kind: kind, Event: event, Target: target, Starts: time.Now().Unix() - 1, Ends: time.Now().Add(7 * 24 * time.Hour).Unix(), ClientAllowed: event == "visit" || kind == "signin", Item: item, Amount: reward}
 		attempts := 1
 		candidate := v
 		if strings.Contains(b.Brief, "[simulate-invalid]") {
@@ -330,7 +331,7 @@ func (s *Service) generatePlannerWithWorkflow(ctx context.Context, a GM, runID, 
 	sysPrompt := fmt.Sprintf(
 		"你是游戏活动策划配置生成 Workflow。仅输出严格符合 Activity JSON 的纯 JSON 对象（无 markdown 代码块）。"+
 			"可用道具：%s，活动类型：cumulative/daily/signin/milestone，事件：building_upgraded/match_completed/visit。"+
-			"时间窗口参考 starts_at=%d, ends_at=%d, id=\"ai-%s\", version=1, client_allowed=true。",
+			"时间窗口参考 starts_at=%d, ends_at=%d, id=\"ai-%s\", version=1，仅 visit/signin 允许 client_allowed=true。",
 		fallbackItem, now.Unix()-1, now.Add(7*24*time.Hour).Unix(), runID[:12],
 	)
 	var history []opsagent.SimpleTextMessage
@@ -347,7 +348,11 @@ func (s *Service) generatePlannerWithWorkflow(ctx context.Context, a GM, runID, 
 		if callErr != nil {
 			return nil, bad(502, "planner_llm_unavailable")
 		}
-		cleaned := strings.TrimSpace(reply)
+		checkedReply, outBlocked := gw.HookTextOutput(ctx, reply)
+		if outBlocked != "" {
+			return nil, bad(400, outBlocked)
+		}
+		cleaned := strings.TrimSpace(checkedReply)
 		cleaned = strings.TrimPrefix(cleaned, "```json")
 		cleaned = strings.TrimPrefix(cleaned, "```")
 		cleaned = strings.TrimSuffix(cleaned, "```")

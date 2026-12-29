@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"miniverse/backend/internal/gamebackend"
 	"net/http"
@@ -25,6 +26,9 @@ const (
 	maxLiveConfigBytes     = 65536
 	feedbackWindowSec      = 600
 	feedbackMaxPerWindow   = 3
+	maxTelemetryWindowSec  = 90 * 86400
+	maxClientTSPastSec     = 30 * 86400
+	maxClientTSFutureSec   = 86400
 )
 
 var validTelemetryNameRe = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,64}$`)
@@ -137,6 +141,7 @@ func (s *Service) handleTelemetryBatch(r *http.Request) (any, error) {
 		propsJSON []byte
 		clientTS  int64
 	}
+	now := time.Now().Unix()
 	prepared := make([]preparedEvent, 0, len(req.Events))
 	for _, ev := range req.Events {
 		name := strings.TrimSpace(ev.EventName)
@@ -150,6 +155,9 @@ func (s *Service) handleTelemetryBatch(r *http.Request) (any, error) {
 		sess := strings.TrimSpace(ev.SessionID)
 		if len(sess) > 64 {
 			return nil, gamebackend.Bad(400, "invalid_session_id")
+		}
+		if ev.ClientTS != 0 && (ev.ClientTS < now-maxClientTSPastSec || ev.ClientTS > now+maxClientTSFutureSec) {
+			return nil, gamebackend.Bad(400, "invalid_client_ts")
 		}
 		props := ev.Props
 		if props == nil {
@@ -175,7 +183,6 @@ func (s *Service) handleTelemetryBatch(r *http.Request) (any, error) {
 		})
 	}
 
-	now := time.Now().Unix()
 	deduped := false
 	inserted := 0
 	err = s.Backend.Transaction(r.Context(), func(tx *sql.Tx) error {
@@ -396,24 +403,27 @@ func (s *Service) handleFeedbackSubmit(r *http.Request) (any, error) {
 	}
 
 	now := time.Now().Unix()
-	var recentCount int
-	if err := s.Backend.DBHandle().QueryRowContext(
-		r.Context(),
-		"SELECT COUNT(*) FROM player_feedback WHERE game_id=? AND player_id=? AND created_at>=?",
-		gameID, playerID, now-feedbackWindowSec,
-	).Scan(&recentCount); err != nil {
-		return nil, err
-	}
-	if recentCount >= feedbackMaxPerWindow {
-		return nil, gamebackend.Bad(429, "feedback_rate_limited")
-	}
-
 	id := "fb_" + gamebackend.RandomHex()[:16]
-	if _, err := s.Backend.DBHandle().ExecContext(
-		r.Context(),
-		"INSERT INTO player_feedback(id,game_id,player_id,category,client_version,scene,message,meta_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,'open',?,?)",
-		id, gameID, playerID, cat, ver, scene, msg, metaRaw, now, now,
-	); err != nil {
+	err = s.Backend.Transaction(r.Context(), func(tx *sql.Tx) error {
+		var recentCount int
+		if err := tx.QueryRowContext(
+			r.Context(),
+			"SELECT COUNT(*) FROM player_feedback WHERE game_id=? AND player_id=? AND created_at>=? FOR UPDATE",
+			gameID, playerID, now-feedbackWindowSec,
+		).Scan(&recentCount); err != nil {
+			return err
+		}
+		if recentCount >= feedbackMaxPerWindow {
+			return gamebackend.Bad(429, "feedback_rate_limited")
+		}
+		_, err := tx.ExecContext(
+			r.Context(),
+			"INSERT INTO player_feedback(id,game_id,player_id,category,client_version,scene,message,meta_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,'open',?,?)",
+			id, gameID, playerID, cat, ver, scene, msg, metaRaw, now, now,
+		)
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"id": id, "status": "open"}, nil
@@ -523,6 +533,9 @@ func (s *Service) handleGMTelemetryOverview(r *http.Request) (any, error) {
 	if until < since {
 		return nil, gamebackend.Bad(400, "invalid_time_range")
 	}
+	if until-since > maxTelemetryWindowSec {
+		return nil, gamebackend.Bad(400, "time_range_too_large")
+	}
 	return s.TelemetryOverview(r.Context(), gm.Game, strings.TrimSpace(q.Get("client_version")), since, until)
 }
 
@@ -533,6 +546,12 @@ func (s *Service) TelemetryOverview(ctx context.Context, gameID, clientVersion s
 	}
 	if since <= 0 {
 		since = until - 7*86400
+	}
+	if until < since {
+		return nil, gamebackend.Bad(400, "invalid_time_range")
+	}
+	if until-since > maxTelemetryWindowSec {
+		return nil, gamebackend.Bad(400, "time_range_too_large")
 	}
 	where := "game_id=? AND created_at>=? AND created_at<=?"
 	args := []any{gameID, since, until}
@@ -855,9 +874,17 @@ func (s *Service) ListPlayerFeedback(ctx context.Context, gameID, category, stat
 }
 
 func csvSafeCell(v string) string {
-	if v != "" {
-		switch v[0] {
-		case '=', '+', '-', '@':
+	if v == "" {
+		return v
+	}
+	switch v[0] {
+	case '=', '+', '-', '@', '\t', '\r', '\n', '|':
+		return "'" + v
+	}
+	trimmed := strings.TrimLeft(v, " \t\r\n")
+	if trimmed != "" {
+		switch trimmed[0] {
+		case '=', '+', '-', '@', '|':
 			return "'" + v
 		}
 	}
@@ -933,17 +960,22 @@ func (s *Service) handleGMFeedbackUpdate(r *http.Request) (any, error) {
 	}
 	now := time.Now().Unix()
 	err = s.Backend.Transaction(r.Context(), func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(
+		var exists int
+		if err := tx.QueryRowContext(
+			r.Context(),
+			"SELECT 1 FROM player_feedback WHERE game_id=? AND id=? FOR UPDATE",
+			gm.Game, id,
+		).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+			return gamebackend.Bad(404, "feedback_not_found")
+		} else if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(
 			r.Context(),
 			"UPDATE player_feedback SET status=?,updated_at=? WHERE game_id=? AND id=?",
 			st, now, gm.Game, id,
-		)
-		if err != nil {
+		); err != nil {
 			return err
-		}
-		aff, _ := res.RowsAffected()
-		if aff == 0 {
-			return gamebackend.Bad(404, "feedback_not_found")
 		}
 		return s.Backend.Audit(r, tx, gm, "feedback_status_update", req.Reason, map[string]any{"feedback_id": id, "status": st})
 	})
@@ -982,35 +1014,30 @@ func (s *Service) handleGMLiveConfigPut(r *http.Request) (any, error) {
 	var nextVer int64
 	var etag string
 	err = s.Backend.Transaction(r.Context(), func(tx *sql.Tx) error {
+		// Seed placeholder row first so concurrent first writes serialize without gap-lock deadlocks or 1062 errors.
+		if _, err := tx.ExecContext(
+			r.Context(),
+			"INSERT IGNORE INTO live_configs(game_id,env,version,etag,payload_json,updated_by,updated_at) VALUES(?,'default',0,'','{}','',0)",
+			gm.Game,
+		); err != nil {
+			return err
+		}
 		var curVer int64
-		err := tx.QueryRowContext(
+		if err := tx.QueryRowContext(
 			r.Context(),
 			"SELECT version FROM live_configs WHERE game_id=? AND env='default' FOR UPDATE",
 			gm.Game,
-		).Scan(&curVer)
-		if errors.Is(err, sql.ErrNoRows) {
-			nextVer = 1
-		} else if err != nil {
+		).Scan(&curVer); err != nil {
 			return err
-		} else {
-			nextVer = curVer + 1
 		}
+		nextVer = curVer + 1
 		sum := sha256.Sum256(append([]byte(strconv.FormatInt(nextVer, 10)+":"), payloadRaw...))
 		etag = fmt.Sprintf("v%d-%s", nextVer, hex.EncodeToString(sum[:8]))
-		if curVer == 0 {
-			_, err = tx.ExecContext(
-				r.Context(),
-				"INSERT INTO live_configs(game_id,env,version,etag,payload_json,updated_by,updated_at) VALUES(?,'default',?,?,?,?,?)",
-				gm.Game, nextVer, etag, payloadRaw, gm.ID, now,
-			)
-		} else {
-			_, err = tx.ExecContext(
-				r.Context(),
-				"UPDATE live_configs SET version=?,etag=?,payload_json=?,updated_by=?,updated_at=? WHERE game_id=? AND env='default'",
-				nextVer, etag, payloadRaw, gm.ID, now, gm.Game,
-			)
-		}
-		if err != nil {
+		if _, err := tx.ExecContext(
+			r.Context(),
+			"UPDATE live_configs SET version=?,etag=?,payload_json=?,updated_by=?,updated_at=? WHERE game_id=? AND env='default'",
+			nextVer, etag, payloadRaw, gm.ID, now, gm.Game,
+		); err != nil {
 			return err
 		}
 		return s.Backend.Audit(r, tx, gm, "live_config_update", req.Reason, map[string]any{"version": nextVer, "etag": etag})
@@ -1020,9 +1047,19 @@ func (s *Service) handleGMLiveConfigPut(r *http.Request) (any, error) {
 	}
 
 	if rdb := s.Backend.RedisClient(); rdb != nil {
-		rCtx, cancel := context.WithTimeout(r.Context(), 150*time.Millisecond)
-		_ = rdb.Del(rCtx, liveConfigCacheKey(gm.Game, "default")).Err()
-		cancel()
+		key := liveConfigCacheKey(gm.Game, "default")
+		var delErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			rCtx, cancel := context.WithTimeout(r.Context(), 150*time.Millisecond)
+			delErr = rdb.Del(rCtx, key).Err()
+			cancel()
+			if delErr == nil {
+				break
+			}
+		}
+		if delErr != nil {
+			slog.Warn("live_config_cache_invalidation_failed", "game_id", gm.Game, "key", key, "error", delErr)
+		}
 	}
 
 	return liveConfigRecord{

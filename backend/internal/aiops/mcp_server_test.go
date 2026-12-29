@@ -261,6 +261,11 @@ func TestMCPRemediationToolsRBACAndValidation(t *testing.T) {
 		t.Fatalf("expected inspect_realtime_rooms output, got %s", rtInspect.Body.String())
 	}
 
+	healthDenied := callMCPHTTP(muxOp, "tok", `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"inspect_service_health","arguments":{"game_id":"sky-island"}}}`)
+	if !strings.Contains(healthDenied.Body.String(), "admin_required_for_global_health") {
+		t.Fatalf("expected non-admin inspect_service_health with game_id rejected, got %s", healthDenied.Body.String())
+	}
+
 	noCohort := callMCPHTTP(muxOp, "tok", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"propose_remediation_batch","arguments":{"game_id":"sky-island","players":["p1"],"actions":[{"type":"inventory_clawback","item":"wood","amount":5}],"dry_run_summary":{"total_players":1},"reason":"test"}}}`)
 	if !strings.Contains(noCohort.Body.String(), "cohort_grounding_required") || fOp.requestsCreated != 0 {
 		t.Fatalf("expected cohort_grounding_required, got %s", noCohort.Body.String())

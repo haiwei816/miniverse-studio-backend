@@ -10,14 +10,15 @@ import (
 )
 
 const (
-	writeWait          = 3 * time.Second
-	pongWait           = 15 * time.Second
-	pingPeriod         = 5 * time.Second
-	maxMessageSize     = 8192
-	sendQueueCap       = 64
-	inputRatePerSec    = 40.0
-	inputBurst         = 60.0
+	writeWait           = 3 * time.Second
+	pongWait            = 15 * time.Second
+	pingPeriod          = 5 * time.Second
+	maxMessageSize      = 65536
+	sendQueueCap        = 64
+	inputRatePerSec     = 40.0
+	inputBurst          = 60.0
 	inputFloodDropLimit = 200
+	inputDropDecayPerS  = 10.0
 )
 
 type tokenBucket struct {
@@ -62,8 +63,10 @@ func (b *tokenBucket) Allow(now time.Time) bool {
 //   - writePump is the sole writer to ws.Conn; readPump is the sole reader.
 type ClientConn struct {
 	PlayerID  string
+	Role      string
 	ws        *websocket.Conn
 	sendCh    chan []byte
+	startOnce sync.Once
 	closeOnce sync.Once
 	drainOnce sync.Once
 	closedCh  chan struct{}
@@ -76,8 +79,15 @@ type ClientConn struct {
 }
 
 func NewClientConn(playerID string, ws *websocket.Conn, tel *telemetry.Recorder, onInput func(ClientFrame), onClose func(*ClientConn)) *ClientConn {
+	c := NewClientConnWithRole(playerID, "", ws, tel, onInput, onClose)
+	c.Start()
+	return c
+}
+
+func NewClientConnWithRole(playerID, role string, ws *websocket.Conn, tel *telemetry.Recorder, onInput func(ClientFrame), onClose func(*ClientConn)) *ClientConn {
 	c := &ClientConn{
 		PlayerID: playerID,
+		Role:     role,
 		ws:       ws,
 		sendCh:   make(chan []byte, sendQueueCap),
 		closedCh: make(chan struct{}),
@@ -90,10 +100,15 @@ func NewClientConn(playerID string, ws *websocket.Conn, tel *telemetry.Recorder,
 	if tel != nil {
 		tel.AddWSConnections(1)
 	}
-	c.wg.Add(2)
-	go c.writePump()
-	go c.readPump()
 	return c
+}
+
+func (c *ClientConn) Start() {
+	c.startOnce.Do(func() {
+		c.wg.Add(2)
+		go c.writePump()
+		go c.readPump()
+	})
 }
 
 func (c *ClientConn) TrySend(frame ServerFrame) bool {
@@ -159,18 +174,27 @@ func (c *ClientConn) readPump() {
 	c.ws.SetPongHandler(func(string) error {
 		return c.ws.SetReadDeadline(time.Now().Add(pongWait))
 	})
-	drops := 0
+	var drops float64
+	lastDrop := time.Now()
 	for {
 		_, data, err := c.ws.ReadMessage()
 		if err != nil {
 			return
 		}
-		if !c.limiter.Allow(time.Now()) {
+		now := time.Now()
+		if !c.limiter.Allow(now) {
 			if c.tel != nil {
 				c.tel.RecordRoomInputDrop()
 			}
-			drops++
-			if drops > inputFloodDropLimit {
+			if elapsed := now.Sub(lastDrop).Seconds(); elapsed > 0 && drops > 0 {
+				drops -= elapsed * inputDropDecayPerS
+				if drops < 0 {
+					drops = 0
+				}
+			}
+			lastDrop = now
+			drops += 1.0
+			if drops > float64(inputFloodDropLimit) {
 				c.Close("input_flood")
 				return
 			}

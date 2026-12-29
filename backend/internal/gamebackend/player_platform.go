@@ -169,8 +169,10 @@ func (s *Service) playerPlatformRoutes(m *http.ServeMux) {
 		}
 		var username string
 		e = s.DB.QueryRowContext(r.Context(), "SELECT username FROM platform_credentials WHERE player_id=?", p).Scan(&username)
-		if errors.Is(e, sql.ErrNoRows) && s.Sandbox {
-			username = "sandbox-player"
+		if errors.Is(e, sql.ErrNoRows) {
+			if s.Sandbox {
+				username = "sandbox-player"
+			}
 			e = nil
 		}
 		return map[string]any{"player_id": p, "username": username}, e

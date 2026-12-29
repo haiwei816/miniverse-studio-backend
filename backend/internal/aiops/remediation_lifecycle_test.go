@@ -352,6 +352,23 @@ func (c *remConn) QueryContext(_ context.Context, q string, args []driver.NamedV
 			return &remRows{cols: []string{"amount"}}, nil
 		}
 		return &remRows{cols: []string{"amount"}, rows: [][]driver.Value{{d}}}, nil
+	case strings.Contains(q, "SELECT COUNT(*) FROM remediation_jobs WHERE game_id=? AND parent_job_id=? AND mode='undo'"):
+		parentID := args[1].Value.(string)
+		var cnt int64
+		for _, j := range c.f.jobs {
+			if j.parentID == parentID && j.mode == "undo" && j.state != "failed" {
+				cnt++
+			}
+		}
+		return &remRows{cols: []string{"c"}, rows: [][]driver.Value{{cnt}}}, nil
+	case strings.Contains(q, "SELECT status FROM remediation_item_logs WHERE game_id=? AND idempotency_key=?"):
+		gid, key := args[0].Value.(string), args[1].Value.(string)
+		for _, l := range c.f.itemLogs {
+			if l.gameID == gid && l.idemKey == key && (l.status == "succeeded" || l.status == "skipped") {
+				return &remRows{cols: []string{"status"}, rows: [][]driver.Value{{l.status}}}, nil
+			}
+		}
+		return &remRows{cols: []string{"status"}}, nil
 	case strings.Contains(q, "SELECT status FROM remediation_item_logs"):
 		jid, key := args[0].Value.(string), args[1].Value.(string)
 		for _, l := range c.f.itemLogs {
@@ -391,6 +408,12 @@ func (c *remConn) QueryContext(_ context.Context, q string, args []driver.NamedV
 			}
 		}
 		return &remRows{cols: []string{"id", "player_id", "idempotency_key", "phase", "status", "before_snapshot", "after_snapshot", "detail", "created_at"}, rows: rows}, nil
+	case strings.Contains(q, "SELECT state FROM remediation_jobs WHERE id=?"):
+		jid := args[0].Value.(string)
+		if j, ok := c.f.jobs[jid]; ok {
+			return &remRows{cols: []string{"state"}, rows: [][]driver.Value{{j.state}}}, nil
+		}
+		return &remRows{cols: []string{"state"}}, nil
 	case strings.Contains(q, "SELECT mode,state FROM remediation_jobs"):
 		jid := args[1].Value.(string)
 		if j, ok := c.f.jobs[jid]; ok {
@@ -463,6 +486,12 @@ func (c *remConn) ExecContext(_ context.Context, q string, args []driver.NamedVa
 			c.f.jobs[j.id] = j
 		}
 		return driver.RowsAffected(1), nil
+	case strings.Contains(q, "UPDATE remediation_jobs SET state='undone'"):
+		jid := args[2].Value.(string)
+		if j, ok := c.f.jobs[jid]; ok {
+			j.state = "undone"
+		}
+		return driver.RowsAffected(1), nil
 	case strings.Contains(q, "UPDATE remediation_jobs SET state='running'"):
 		jid := args[1].Value.(string)
 		if j, ok := c.f.jobs[jid]; ok {
@@ -508,6 +537,35 @@ func (c *remConn) ExecContext(_ context.Context, q string, args []driver.NamedVa
 			j.failed = args[3].Value.(int64)
 			j.lastErr = args[4].Value.(string)
 		}
+		return driver.RowsAffected(1), nil
+	case strings.Contains(q, "UPDATE remediation_item_logs SET status='succeeded'"):
+		jid, key := args[3].Value.(string), args[4].Value.(string)
+		for _, l := range c.f.itemLogs {
+			if l.jobID == jid && l.idemKey == key {
+				l.status = "succeeded"
+				l.beforeRaw = args[0].Value.([]byte)
+				l.afterRaw = args[1].Value.([]byte)
+				l.detail = ""
+			}
+		}
+		return driver.RowsAffected(1), nil
+	case strings.Contains(q, "INSERT INTO remediation_item_logs") && strings.Contains(q, "ON DUPLICATE KEY UPDATE"):
+		jid, key, status := args[0].Value.(string), args[3].Value.(string), args[5].Value.(string)
+		for _, l := range c.f.itemLogs {
+			if l.jobID == jid && l.idemKey == key {
+				if l.status != "succeeded" && l.status != "skipped" {
+					l.status = status
+					l.detail = args[6].Value.(string)
+				}
+				return driver.RowsAffected(1), nil
+			}
+		}
+		c.f.nextLogID++
+		c.f.itemLogs = append(c.f.itemLogs, &remItemLog{
+			id: c.f.nextLogID, jobID: jid, gameID: args[1].Value.(string),
+			playerID: args[2].Value.(string), idemKey: key, phase: args[4].Value.(string),
+			status: status, detail: args[6].Value.(string), createdAt: args[7].Value.(int64),
+		})
 		return driver.RowsAffected(1), nil
 	case strings.Contains(q, "INSERT INTO remediation_item_logs"):
 		c.f.nextLogID++
@@ -967,19 +1025,30 @@ func TestRemediationRoutesAndApprovalHooks(t *testing.T) {
 		t.Fatalf("continue canary HTTP failed: %d %s", w.Code, w.Body.String())
 	}
 
-	// Mark completed and exercise undo validation + approval + HTTP undo-request
+	// Mark completed and exercise undo validation + HTTP undo-request + approval + duplicate undo rejection (C4)
 	f.jobs[jobID].state = "completed"
 	undoRaw, _ := json.Marshal(RemediationUndoRequest{SourceJobID: jobID})
 	if err := svc.validateRemediationUndoRequest(ctx, "sky-island", undoRaw); err != nil {
 		t.Fatalf("validate undo request failed: %v", err)
+	}
+	if w := doReq("POST", "/gm/games/sky-island/remediation/jobs/"+jobID+"/undo-request", `{"reason":"revert mistake"}`); w.Code != 200 {
+		t.Fatalf("create undo-request HTTP failed: %d %s", w.Code, w.Body.String())
 	}
 	if err := gb.Transaction(ctx, func(tx *sql.Tx) error {
 		return svc.approveRemediationUndoTx(ctx, tx, gm, "req-undo-1", "rollback", undoRaw)
 	}); err != nil {
 		t.Fatalf("approve undo tx failed: %v", err)
 	}
-	if w := doReq("POST", "/gm/games/sky-island/remediation/jobs/"+jobID+"/undo-request", `{"reason":"revert mistake"}`); w.Code != 200 {
-		t.Fatalf("create undo-request HTTP failed: %d %s", w.Code, w.Body.String())
+	if f.jobs[jobID].state != "undone" {
+		t.Fatalf("expected source job marked undone, got %q", f.jobs[jobID].state)
+	}
+	if err := gb.Transaction(ctx, func(tx *sql.Tx) error {
+		return svc.approveRemediationUndoTx(ctx, tx, gm, "req-undo-2", "double rollback", undoRaw)
+	}); err == nil {
+		t.Fatalf("expected second approveRemediationUndoTx rejected with 409")
+	}
+	if w := doReq("POST", "/gm/games/sky-island/remediation/jobs/"+jobID+"/undo-request", `{"reason":"second revert"}`); w.Code != 409 {
+		t.Fatalf("expected duplicate undo-request HTTP 409, got %d %s", w.Code, w.Body.String())
 	}
 
 	// Ensure instance_drain AfterCommit invokes Realtime.RequestInstanceDrain

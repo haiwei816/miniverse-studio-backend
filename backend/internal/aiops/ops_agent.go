@@ -50,12 +50,28 @@ func (s *Service) OpsAgentConfig() (string, string, string, string) {
 }
 
 func (s *Service) setOpsAgentConfig(protocol, url, apiKey, model string) {
+	key := strings.TrimSpace(apiKey)
+	src := ""
+	if key != "" {
+		src = "memory"
+	}
+	s.setOpsAgentConfigWithSource(protocol, url, key, model, false, src)
+}
+
+func (s *Service) setOpsAgentConfigWithSource(protocol, url, apiKey, model string, persisted bool, source string) {
 	s.opsMu.Lock()
 	defer s.opsMu.Unlock()
 	s.opsProtocol = strings.TrimSpace(protocol)
 	s.opsURL = strings.TrimSpace(url)
 	s.opsAPIKey = strings.TrimSpace(apiKey)
 	s.opsModel = strings.TrimSpace(model)
+	if s.opsAPIKey == "" {
+		s.opsKeyPersisted = false
+		s.opsKeySource = ""
+	} else {
+		s.opsKeyPersisted = persisted
+		s.opsKeySource = source
+	}
 }
 
 func encryptOpsSecret(key []byte, plain string) (string, error) {
@@ -119,25 +135,35 @@ func (s *Service) loadPersistedOpsAgentConfig() {
 		return
 	}
 	var key string
+	persisted := false
+	source := ""
 	if keyEncrypted && cipherText != "" && len(s.OpsAgentSecretKey) == 32 {
 		decrypted, derr := decryptOpsSecret(s.OpsAgentSecretKey, cipherText)
 		if derr != nil {
 			slog.Warn("ops_agent_secret_decrypt_failed")
 		} else {
 			key = decrypted
+			persisted = true
+			source = "database"
 		}
 	}
 	if strings.TrimSpace(u) != "" || strings.TrimSpace(model) != "" || key != "" {
 		if key == "" {
 			_, _, envKey, _ := s.OpsAgentConfig()
 			key = envKey
+			if key != "" {
+				source = "environment"
+			}
 		}
-		s.setOpsAgentConfig(proto, u, key, model)
+		s.setOpsAgentConfigWithSource(proto, u, key, model, persisted, source)
 	}
 }
 
 func (s *Service) savePersistedOpsAgentConfigTx(ctx context.Context, tx *sql.Tx, adminID, proto, u, apiKey, model string) (bool, error) {
 	trimmedKey := strings.TrimSpace(apiKey)
+	if trimmedKey != "" && len(s.OpsAgentSecretKey) != 32 && tx != nil && !s.Backend.IsSandbox() {
+		return false, gamebackend.Bad(503, "ops_agent_secret_key_not_configured")
+	}
 	cipherText := ""
 	keyEncrypted := false
 	if len(s.OpsAgentSecretKey) == 32 && trimmedKey != "" {
@@ -173,12 +199,17 @@ func maskSecret(secret string) string {
 
 func (s *Service) opsAgentConfigResponse(gm gamebackend.GM) map[string]any {
 	proto, u, key, model := s.OpsAgentConfig()
+	s.opsMu.RLock()
+	keyPersisted := s.opsKeyPersisted
+	keySource := s.opsKeySource
+	s.opsMu.RUnlock()
 	return map[string]any{
 		"protocol":       proto,
 		"url":            u,
 		"model":          model,
 		"has_api_key":    key != "",
-		"key_persisted":  len(s.OpsAgentSecretKey) == 32 && key != "",
+		"key_persisted":  keyPersisted,
+		"key_source":     keySource,
 		"api_key_masked": maskSecret(key),
 		"configured":     u != "" && model != "",
 		"sandbox":        s.Backend.IsSandbox(),
@@ -186,12 +217,14 @@ func (s *Service) opsAgentConfigResponse(gm gamebackend.GM) map[string]any {
 	}
 }
 
-func (s *Service) persistOpsAgentConfigWithAudit(r *http.Request, gm gamebackend.GM, proto, normalizedURL, apiKey, model string) error {
+func (s *Service) persistOpsAgentConfigWithAudit(r *http.Request, gm gamebackend.GM, proto, normalizedURL, apiKey, model string) (bool, error) {
 	if s.Backend.DBHandle() == nil {
-		return nil
+		return false, nil
 	}
-	return s.Backend.Transaction(r.Context(), func(tx *sql.Tx) error {
-		keyPersisted, err := s.savePersistedOpsAgentConfigTx(r.Context(), tx, gm.ID, proto, normalizedURL, apiKey, model)
+	var keyPersisted bool
+	err := s.Backend.Transaction(r.Context(), func(tx *sql.Tx) error {
+		var err error
+		keyPersisted, err = s.savePersistedOpsAgentConfigTx(r.Context(), tx, gm.ID, proto, normalizedURL, apiKey, model)
 		if err != nil {
 			return err
 		}
@@ -201,6 +234,7 @@ func (s *Service) persistOpsAgentConfigWithAudit(r *http.Request, gm gamebackend
 			"has_api_key": strings.TrimSpace(apiKey) != "", "key_persisted": keyPersisted,
 		})
 	})
+	return keyPersisted, err
 }
 
 func (s *Service) persistOpsAgentRun(ctx context.Context, r *http.Request, a gamebackend.GM, question string, res opsagent.RunResult) (string, int64, error) {
@@ -289,10 +323,10 @@ func (s *Service) handlePutOpsAgentConfig(r *http.Request) (any, error) {
 		nextKey = curKey
 	}
 	if nextURL == "" {
-		if err := s.persistOpsAgentConfigWithAudit(r, gm, "", "", "", ""); err != nil {
+		if _, err := s.persistOpsAgentConfigWithAudit(r, gm, "", "", "", ""); err != nil {
 			return nil, err
 		}
-		s.setOpsAgentConfig("", "", "", "")
+		s.setOpsAgentConfigWithSource("", "", "", "", false, "")
 		return s.opsAgentConfigResponse(gm), nil
 	}
 	normalized, proto, verr := opsagent.ValidateModelConfig(opsagent.ModelConfig{
@@ -305,10 +339,17 @@ func (s *Service) handlePutOpsAgentConfig(r *http.Request) (any, error) {
 		}
 		return nil, gamebackend.Bad(400, "invalid_ops_agent_url")
 	}
-	if err := s.persistOpsAgentConfigWithAudit(r, gm, proto, normalized, nextKey, nextModel); err != nil {
+	keyPersisted, err := s.persistOpsAgentConfigWithAudit(r, gm, proto, normalized, nextKey, nextModel)
+	if err != nil {
 		return nil, err
 	}
-	s.setOpsAgentConfig(proto, normalized, nextKey, nextModel)
+	src := "memory"
+	if keyPersisted {
+		src = "database"
+	} else if nextKey == "" {
+		src = ""
+	}
+	s.setOpsAgentConfigWithSource(proto, normalized, nextKey, nextModel, keyPersisted, src)
 	return s.opsAgentConfigResponse(gm), nil
 }
 
@@ -409,16 +450,31 @@ func (s *Service) handleModelsOpsAgent(r *http.Request) (any, error) {
 		if chosen == "" && len(models) > 0 {
 			chosen = models[0]
 		}
-		if chosen != "" {
-			if normalized, proto, verr := opsagent.ValidateModelConfig(opsagent.ModelConfig{
-				Protocol: targetProto, URL: targetURL, APIKey: targetKey, Model: chosen, Sandbox: s.Backend.IsSandbox(),
-			}); verr == nil {
-				if err := s.persistOpsAgentConfigWithAudit(r, gm, proto, normalized, targetKey, chosen); err == nil {
-					s.setOpsAgentConfig(proto, normalized, targetKey, chosen)
-					saved = true
-				}
-			}
+		if chosen == "" {
+			return nil, gamebackend.Bad(400, "ops_agent_model_required")
 		}
+		normalized, proto, verr := opsagent.ValidateModelConfig(opsagent.ModelConfig{
+			Protocol: targetProto, URL: targetURL, APIKey: targetKey, Model: chosen, Sandbox: s.Backend.IsSandbox(),
+		})
+		if verr != nil {
+			var ae *opsagent.Error
+			if errors.As(verr, &ae) {
+				return nil, gamebackend.Bad(ae.Status, ae.Code)
+			}
+			return nil, gamebackend.Bad(400, "invalid_ops_agent_url")
+		}
+		keyPersisted, err := s.persistOpsAgentConfigWithAudit(r, gm, proto, normalized, targetKey, chosen)
+		if err != nil {
+			return nil, err
+		}
+		src := "memory"
+		if keyPersisted {
+			src = "database"
+		} else if targetKey == "" {
+			src = ""
+		}
+		s.setOpsAgentConfigWithSource(proto, normalized, targetKey, chosen, keyPersisted, src)
+		saved = true
 	}
 	return map[string]any{"ok": true, "models": models, "count": len(models), "latency_ms": latencyMS, "saved": saved, "config": s.opsAgentConfigResponse(gm)}, nil
 }

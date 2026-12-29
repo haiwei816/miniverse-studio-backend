@@ -17,7 +17,7 @@ const (
 	mqPlayerAssignPrefix = "mv:rt:mq:passign:"
 	mqQueuePtrPrefix     = "mv:rt:mq:qid:"
 	mqRosterPrefix       = "mv:rt:roster:"
-	rosterRedisTTL       = 15 * time.Minute
+	rosterRedisTTL       = 35 * time.Minute
 	launchWindowTTL      = 15 * time.Second
 )
 
@@ -80,6 +80,7 @@ type redisQueuePointer struct {
 	GameID     string `json:"game_id"`
 	Mode       string `json:"mode"`
 	MinPlayers int    `json:"min_players"`
+	MaxPlayers int    `json:"max_players,omitempty"`
 }
 
 type redisAssignmentRecord struct {
@@ -91,11 +92,60 @@ type redisAssignmentRecord struct {
 type redisRosterRecord struct {
 	GameID      string   `json:"game_id"`
 	MatchID     string   `json:"match_id"`
+	Mode        string   `json:"mode,omitempty"`
+	HostID      string   `json:"host_id,omitempty"`
+	MaxPlayers  int      `json:"max_players,omitempty"`
 	InstanceID  string   `json:"instance_id"`
 	PublicWSURL string   `json:"public_ws_url,omitempty"`
 	Roster      []string `json:"roster"`
 	Seed        uint32   `json:"seed"`
 	MaxTicks    int      `json:"max_ticks"`
+}
+
+type redisMatchReqRecord struct {
+	GameID           string `json:"game_id"`
+	Mode             string `json:"mode,omitempty"`
+	MinPlayers       int    `json:"min_players,omitempty"`
+	MaxPlayers       int    `json:"max_players,omitempty"`
+	MaxTicks         int    `json:"max_ticks,omitempty"`
+	Seed             uint32 `json:"seed,omitempty"`
+	HostID           string `json:"host_id,omitempty"`
+	HostGraceTimeout int64  `json:"host_grace_ns,omitempty"`
+}
+
+func encodeRedisMatchReq(req MatchRequest) ([]byte, error) {
+	return json.Marshal(redisMatchReqRecord{
+		GameID:           req.GameID,
+		Mode:             req.Mode,
+		MinPlayers:       req.MinPlayers,
+		MaxPlayers:       req.MaxPlayers,
+		MaxTicks:         req.MaxTicks,
+		Seed:             req.Seed,
+		HostID:           req.HostID,
+		HostGraceTimeout: int64(req.HostGraceTimeout),
+	})
+}
+
+func decodeRedisMatchReq(raw string, fallback MatchRequest) MatchRequest {
+	var rec redisMatchReqRecord
+	if err := json.Unmarshal([]byte(raw), &rec); err != nil || rec.GameID == "" {
+		return fallback
+	}
+	policy := DefaultRewardPolicy(rec.GameID)
+	return MatchRequest{
+		GameID:           rec.GameID,
+		Mode:             rec.Mode,
+		MinPlayers:       rec.MinPlayers,
+		MaxPlayers:       rec.MaxPlayers,
+		MaxTicks:         rec.MaxTicks,
+		Seed:             rec.Seed,
+		HostID:           rec.HostID,
+		HostGraceTimeout: time.Duration(rec.HostGraceTimeout),
+		BoardID:          policy.BoardID,
+		Season:           policy.Season,
+		RewardItem:       policy.RewardItem,
+		WinnerReward:     policy.WinnerReward,
+	}
 }
 
 type enqueueOutcome struct {
@@ -125,7 +175,7 @@ func mqKeys(qKey string) (zsetKey, metaKey, launchKey string) {
 }
 
 func (s *redisMatchQueueStore) Enqueue(ctx context.Context, qKey string, req MatchRequest, newQueueID string, now time.Time) (enqueueOutcome, error) {
-	reqJSON, err := json.Marshal(req)
+	reqJSON, err := encodeRedisMatchReq(req)
 	if err != nil {
 		return enqueueOutcome{}, err
 	}
@@ -162,10 +212,7 @@ func (s *redisMatchQueueStore) Enqueue(ctx context.Context, qKey string, req Mat
 			Req:           req,
 		}, nil
 	case "matched":
-		var storedReq MatchRequest
-		if err := json.Unmarshal([]byte(fmt.Sprint(raw[2])), &storedReq); err != nil || storedReq.GameID == "" {
-			storedReq = req
-		}
+		storedReq := decodeRedisMatchReq(fmt.Sprint(raw[2]), req)
 		nextQID := fmt.Sprint(raw[3])
 		players := make([]string, 0, len(raw)-4)
 		for _, item := range raw[4:] {
@@ -189,7 +236,7 @@ func (s *redisMatchQueueStore) Rollback(ctx context.Context, qKey, queueID strin
 	if len(players) == 0 {
 		return nil
 	}
-	reqJSON, err := json.Marshal(req)
+	reqJSON, err := encodeRedisMatchReq(req)
 	if err != nil {
 		return err
 	}
@@ -210,8 +257,46 @@ func (s *redisMatchQueueStore) Rollback(ctx context.Context, qKey, queueID strin
 	return matchRollbackScript.Run(rCtx, s.rdb, []string{zKey, mKey, lKey}, args...).Err()
 }
 
-func (s *redisMatchQueueStore) SaveQueuePointer(ctx context.Context, queueID, gameID, mode string, minPlayers int) error {
-	raw, err := json.Marshal(redisQueuePointer{GameID: gameID, Mode: mode, MinPlayers: minPlayers})
+// -- roster_join_v1
+var rosterJoinScript = redis.NewScript(`-- roster_join_v1
+local raw = redis.call("GET", KEYS[1])
+if not raw then
+	return {"not_found", ""}
+end
+local rec = cjson.decode(raw)
+if rec["game_id"] ~= ARGV[1] then
+	return {"not_found", ""}
+end
+local roster = rec["roster"] or {}
+for i = 1, #roster do
+	if roster[i] == ARGV[2] then
+		redis.call("PEXPIRE", KEYS[1], tonumber(ARGV[3]))
+		return {"ok", raw}
+	end
+end
+local mode = rec["mode"] or "arena-v1"
+if mode == "" then
+	mode = "arena-v1"
+end
+if mode ~= "relay-v1" then
+	return {"player_not_in_roster", ""}
+end
+local maxP = tonumber(rec["max_players"] or 4)
+if not maxP or maxP <= 0 then
+	maxP = 4
+end
+if #roster >= maxP then
+	return {"room_full", ""}
+end
+table.insert(roster, ARGV[2])
+rec["roster"] = roster
+local updated = cjson.encode(rec)
+redis.call("SET", KEYS[1], updated, "PX", tonumber(ARGV[3]))
+return {"ok", updated}
+`)
+
+func (s *redisMatchQueueStore) SaveQueuePointer(ctx context.Context, queueID, gameID, mode string, minPlayers, maxPlayers int) error {
+	raw, err := json.Marshal(redisQueuePointer{GameID: gameID, Mode: mode, MinPlayers: minPlayers, MaxPlayers: maxPlayers})
 	if err != nil {
 		return err
 	}
@@ -227,16 +312,24 @@ func (s *redisMatchQueueStore) SaveAssignment(ctx context.Context, qKey, queueID
 	if err != nil {
 		return err
 	}
-	if err := s.rdb.Set(ctx, mqAssignmentPrefix+queueID, string(raw), assignmentTTL).Err(); err != nil {
+	assignKey := mqAssignmentPrefix + queueID
+	writtenKeys := []string{assignKey}
+	if err := s.rdb.Set(ctx, assignKey, string(raw), assignmentTTL).Err(); err != nil {
 		return err
 	}
 	for pid := range tickets {
-		if err := s.rdb.Set(ctx, mqPlayerAssignPrefix+gameID+":"+pid, queueID, assignmentTTL).Err(); err != nil {
+		pKey := mqPlayerAssignPrefix + gameID + ":" + pid
+		if err := s.rdb.Set(ctx, pKey, queueID, assignmentTTL).Err(); err != nil {
+			_ = s.rdb.Del(context.Background(), writtenKeys...).Err()
 			return err
 		}
+		writtenKeys = append(writtenKeys, pKey)
 	}
 	_, _, lKey := mqKeys(qKey)
-	_ = s.rdb.HDel(ctx, lKey, queueID).Err()
+	if err := s.rdb.HDel(ctx, lKey, queueID).Err(); err != nil {
+		_ = s.rdb.Del(context.Background(), writtenKeys...).Err()
+		return err
+	}
 	return nil
 }
 
@@ -315,9 +408,13 @@ func (s *redisMatchQueueStore) checkLaunching(ctx context.Context, lKey, queueID
 
 func (s *redisMatchQueueStore) QueueStatus(ctx context.Context, gameID, queueID, playerID string, now time.Time) (MatchTicketResponse, error) {
 	matchedOther := false
-	if rec, ok, err := s.GetAssignment(ctx, queueID); err == nil && ok {
+	rec, ok, aErr := s.GetAssignment(ctx, queueID)
+	if aErr != nil {
+		return MatchTicketResponse{}, aErr
+	}
+	if ok {
 		if rec.GameID != gameID {
-			return MatchTicketResponse{}, errors.New("queue_not_found")
+			return MatchTicketResponse{}, ErrQueueNotFound
 		}
 		if tkt, found := rec.Tickets[playerID]; found {
 			return tkt, nil
@@ -331,19 +428,19 @@ func (s *redisMatchQueueStore) QueueStatus(ctx context.Context, gameID, queueID,
 			if tkt, ok := s.getPlayerAssignment(ctx, gameID, playerID); ok {
 				return tkt, nil
 			}
-			return MatchTicketResponse{}, errors.New("player_not_in_match")
+			return MatchTicketResponse{}, ErrPlayerNotInMatch
 		}
-		return MatchTicketResponse{}, errors.New("queue_not_found")
+		return MatchTicketResponse{}, ErrQueueNotFound
 	}
 	if err != nil {
 		return MatchTicketResponse{}, err
 	}
 	var ptr redisQueuePointer
 	if err := json.Unmarshal([]byte(ptrRaw), &ptr); err != nil || ptr.GameID != gameID {
-		return MatchTicketResponse{}, errors.New("queue_not_found")
+		return MatchTicketResponse{}, ErrQueueNotFound
 	}
 
-	zKey, mKey, lKey := mqKeys(ptr.GameID + ":" + ptr.Mode)
+	zKey, mKey, lKey := mqKeys(matchQueueKey(ptr.GameID, ptr.Mode, ptr.MinPlayers, ptr.MaxPlayers))
 	if resp, launching := s.checkLaunching(ctx, lKey, queueID, playerID, ptr.MinPlayers, now); launching {
 		return resp, nil
 	}
@@ -380,18 +477,21 @@ func (s *redisMatchQueueStore) QueueStatus(ctx context.Context, gameID, queueID,
 		return resp, nil
 	}
 	if matchedOther {
-		return MatchTicketResponse{}, errors.New("player_not_in_match")
+		return MatchTicketResponse{}, ErrPlayerNotInMatch
 	}
-	return MatchTicketResponse{}, errors.New("player_not_in_queue")
+	return MatchTicketResponse{}, ErrPlayerNotInQueue
 }
 
-func (s *redisMatchQueueStore) SaveRoster(ctx context.Context, roomID string, meta *roomRoster) {
+func (s *redisMatchQueueStore) SaveRoster(ctx context.Context, roomID string, meta *roomRoster) error {
 	if meta == nil {
-		return
+		return nil
 	}
 	raw, err := json.Marshal(redisRosterRecord{
 		GameID:      meta.gameID,
 		MatchID:     meta.matchID,
+		Mode:        meta.mode,
+		HostID:      meta.hostID,
+		MaxPlayers:  meta.maxPlayers,
 		InstanceID:  meta.instanceID,
 		PublicWSURL: meta.publicWSURL,
 		Roster:      meta.roster,
@@ -399,20 +499,65 @@ func (s *redisMatchQueueStore) SaveRoster(ctx context.Context, roomID string, me
 		MaxTicks:    meta.maxTicks,
 	})
 	if err != nil {
-		return
+		return err
 	}
 	rCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	_ = s.rdb.Set(rCtx, mqRosterPrefix+roomID, string(raw), rosterRedisTTL).Err()
+	return s.rdb.Set(rCtx, mqRosterPrefix+roomID, string(raw), rosterRedisTTL).Err()
 }
 
-func (s *redisMatchQueueStore) GetRoster(ctx context.Context, roomID string) (*roomRoster, bool) {
+func (s *redisMatchQueueStore) GetRoster(ctx context.Context, roomID string) (*roomRoster, bool, error) {
 	rCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 	val, err := s.rdb.Get(rCtx, mqRosterPrefix+roomID).Result()
-	if err != nil {
-		return nil, false
+	if errors.Is(err, redis.Nil) {
+		return nil, false, nil
 	}
+	if err != nil {
+		return nil, false, err
+	}
+	meta, ok := decodeRedisRosterJSON(val)
+	if !ok {
+		return nil, false, nil
+	}
+	return meta, true, nil
+}
+
+func (s *redisMatchQueueStore) JoinRoster(ctx context.Context, roomID, gameID, playerID string) (*roomRoster, error) {
+	rCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	res, err := rosterJoinScript.Run(
+		rCtx, s.rdb,
+		[]string{mqRosterPrefix + roomID},
+		gameID,
+		playerID,
+		strconv.FormatInt(rosterRedisTTL.Milliseconds(), 10),
+	).Slice()
+	if err != nil {
+		return nil, err
+	}
+	if len(res) < 2 {
+		return nil, errors.New("unexpected_roster_join_result")
+	}
+	switch fmt.Sprint(res[0]) {
+	case "ok":
+		meta, ok := decodeRedisRosterJSON(fmt.Sprint(res[1]))
+		if !ok {
+			return nil, errors.New("invalid_roster_record")
+		}
+		return meta, nil
+	case "not_found":
+		return nil, ErrRoomNotFound
+	case "player_not_in_roster":
+		return nil, ErrPlayerNotInRoster
+	case "room_full":
+		return nil, ErrRoomFull
+	default:
+		return nil, errors.New("unknown_roster_join_status")
+	}
+}
+
+func decodeRedisRosterJSON(val string) (*roomRoster, bool) {
 	var rec redisRosterRecord
 	if err := json.Unmarshal([]byte(val), &rec); err != nil {
 		return nil, false
@@ -424,6 +569,9 @@ func (s *redisMatchQueueStore) GetRoster(ctx context.Context, roomID string) (*r
 	return &roomRoster{
 		gameID:      rec.GameID,
 		matchID:     rec.MatchID,
+		mode:        rec.Mode,
+		hostID:      rec.HostID,
+		maxPlayers:  rec.MaxPlayers,
 		instanceID:  rec.InstanceID,
 		publicWSURL: rec.PublicWSURL,
 		players:     allowed,

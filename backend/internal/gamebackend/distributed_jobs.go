@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"miniverse/backend/internal/lock"
 	"miniverse/backend/internal/mq"
 	"miniverse/backend/internal/redisx"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -90,8 +92,12 @@ func decodeBoardMember(mode, member string) (Rank, bool) {
 	}, true
 }
 
+func boardKeyBase(game, board, season string) string {
+	return url.QueryEscape(game) + ":" + url.QueryEscape(board) + ":" + url.QueryEscape(season)
+}
+
 func boardRedisKeys(game, board, season string) (zkey, hkey, emptyKey string) {
-	base := game + ":" + board + ":" + season
+	base := boardKeyBase(game, board, season)
 	return "mv:board:z:" + base, "mv:board:h:" + base, "mv:board:empty:" + base
 }
 
@@ -159,7 +165,7 @@ func (s *Service) readBoardFromRedis(ctx context.Context, game, board, season, m
 		if s.Telemetry != nil {
 			s.Telemetry.RecordCacheMiss()
 		}
-		_, err, _ := s.caches.boardSF.Do(game+":"+board+":"+season, func() (boardData, error) {
+		_, err, _ := s.caches.boardSF.Do(boardKeyBase(game, board, season), func() (boardData, error) {
 			return boardData{}, s.hydrateBoardZSet(ctx, game, board, season, mode)
 		})
 		if err != nil {
@@ -246,6 +252,18 @@ func (s *Service) hydrateBoardZSet(ctx context.Context, game, board, season, mod
 	}
 
 	const chunk = 500
+	nonce := random()[:12]
+	tmpZKey := zkey + ":tmp:" + nonce
+	tmpHKey := hkey + ":tmp:" + nonce
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			cCtx, cCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			_ = rdb.Del(cCtx, tmpZKey, tmpHKey).Err()
+			cCancel()
+		}
+	}()
+
 	for i := 0; i < len(items); i += chunk {
 		end := min(len(items), i+chunk)
 		pipe := rdb.Pipeline()
@@ -256,18 +274,25 @@ func (s *Service) hydrateBoardZSet(ctx context.Context, game, board, season, mod
 			zs = append(zs, redis.Z{Score: 0, Member: member})
 			hvals = append(hvals, it.player, member)
 		}
-		pipe.ZAdd(rCtx, zkey, zs...)
-		pipe.HSet(rCtx, hkey, hvals...)
+		pipe.ZAdd(rCtx, tmpZKey, zs...)
+		pipe.HSet(rCtx, tmpHKey, hvals...)
+		pipe.Expire(rCtx, tmpZKey, ttl)
+		pipe.Expire(rCtx, tmpHKey, ttl)
 		if _, err := pipe.Exec(rCtx); err != nil {
 			return err
 		}
 	}
-	pipe := rdb.Pipeline()
+	pipe := rdb.TxPipeline()
+	pipe.Rename(rCtx, tmpZKey, zkey)
+	pipe.Rename(rCtx, tmpHKey, hkey)
 	pipe.Expire(rCtx, zkey, ttl)
 	pipe.Expire(rCtx, hkey, ttl)
 	pipe.Del(rCtx, ekey)
-	_, err = pipe.Exec(rCtx)
-	return err
+	if _, err = pipe.Exec(rCtx); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	return nil
 }
 
 func (s *Service) handleRewardBatchMessage(ctx context.Context, msg mq.Message) error {
@@ -278,6 +303,15 @@ func (s *Service) handleRewardBatchMessage(ctx context.Context, msg mq.Message) 
 	if s.DB == nil {
 		return nil
 	}
+	var existingState string
+	if err := s.DB.QueryRowContext(ctx, "SELECT state FROM batch_grant_jobs WHERE id=?", p.JobID).Scan(&existingState); err == nil {
+		if existingState == "completed" {
+			return nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
 	players := p.Players
 	if p.BroadcastAll {
 		rows, err := s.DB.QueryContext(ctx, "SELECT player_id FROM profiles WHERE game_id=? ORDER BY player_id", p.GameID)
@@ -301,11 +335,14 @@ func (s *Service) handleRewardBatchMessage(ctx context.Context, msg mq.Message) 
 	}
 
 	now := time.Now().Unix()
-	_, _ = s.DB.ExecContext(ctx, "UPDATE batch_grant_jobs SET total_players=?,state='running',updated_at=? WHERE id=?", len(players), now, p.JobID)
+	if _, err := s.DB.ExecContext(ctx, "UPDATE batch_grant_jobs SET total_players=?,state='running',updated_at=? WHERE id=?", len(players), now, p.JobID); err != nil {
+		return err
+	}
 
 	const batchSize = 200
 	var succeeded, failed int
 	var lastErr string
+	var retryableErr error
 	for i := 0; i < len(players); i += batchSize {
 		end := min(len(players), i+batchSize)
 		err := s.transaction(ctx, func(tx *sql.Tx) error {
@@ -319,10 +356,16 @@ func (s *Service) handleRewardBatchMessage(ctx context.Context, msg mq.Message) 
 		if err != nil {
 			failed += end - i
 			lastErr = err.Error()
+			var prob Problem
+			if !errors.As(err, &prob) && retryableErr == nil {
+				retryableErr = err
+			}
 		} else {
 			succeeded += end - i
 		}
-		_, _ = s.DB.ExecContext(ctx, "UPDATE batch_grant_jobs SET succeeded_players=?,failed_players=?,last_error=?,updated_at=? WHERE id=?", succeeded, failed, lastErr, time.Now().Unix(), p.JobID)
+		if _, uErr := s.DB.ExecContext(ctx, "UPDATE batch_grant_jobs SET succeeded_players=?,failed_players=?,last_error=?,updated_at=? WHERE id=?", succeeded, failed, lastErr, time.Now().Unix(), p.JobID); uErr != nil {
+			return uErr
+		}
 	}
 
 	finalState := "completed"
@@ -331,8 +374,10 @@ func (s *Service) handleRewardBatchMessage(ctx context.Context, msg mq.Message) 
 	} else if failed > 0 {
 		finalState = "partial_failed"
 	}
-	_, _ = s.DB.ExecContext(ctx, "UPDATE batch_grant_jobs SET state=?,succeeded_players=?,failed_players=?,last_error=?,updated_at=? WHERE id=?", finalState, succeeded, failed, lastErr, time.Now().Unix(), p.JobID)
-	return nil
+	if _, err := s.DB.ExecContext(ctx, "UPDATE batch_grant_jobs SET state=?,succeeded_players=?,failed_players=?,last_error=?,updated_at=? WHERE id=?", finalState, succeeded, failed, lastErr, time.Now().Unix(), p.JobID); err != nil {
+		return err
+	}
+	return retryableErr
 }
 
 // startSeasonAutoSettler periodically checks for expired, unsettled seasons and settles them
@@ -367,19 +412,25 @@ func (s *Service) runAutoSettleCycle(ctx context.Context) {
 	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	// Wait 60s past ends_at before auto-settling so manual GM settlement flows never race right at close time.
 	rows, err := s.DB.QueryContext(qCtx, "SELECT game_id,id,season FROM boards WHERE settled=FALSE AND ends_at<=? LIMIT 10", now-60)
-	cancel()
 	if err != nil {
+		cancel()
 		return
 	}
 	type dueBoard struct{ game, id, season string }
 	var due []dueBoard
 	for rows.Next() {
 		var d dueBoard
-		if err := rows.Scan(&d.game, &d.id, &d.season); err == nil {
-			due = append(due, d)
+		if err := rows.Scan(&d.game, &d.id, &d.season); err != nil {
+			slog.Warn("auto_settle_scan_failed", "error", err)
+			continue
 		}
+		due = append(due, d)
+	}
+	if err := rows.Err(); err != nil {
+		slog.Warn("auto_settle_rows_failed", "error", err)
 	}
 	rows.Close()
+	cancel()
 
 	for _, b := range due {
 		if ctx.Err() != nil {

@@ -21,7 +21,17 @@ func (s *Service) HandleRemediationBatchMessage(ctx context.Context, msg mq.Mess
 	if db == nil {
 		return nil
 	}
-	_, _ = db.ExecContext(ctx, "UPDATE remediation_jobs SET state='running',updated_at=? WHERE id=?", time.Now().Unix(), p.JobID)
+	var existingState string
+	if err := db.QueryRowContext(ctx, "SELECT state FROM remediation_jobs WHERE id=?", p.JobID).Scan(&existingState); err == nil {
+		if existingState == "completed" {
+			return nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE remediation_jobs SET state='running',updated_at=? WHERE id=?", time.Now().Unix(), p.JobID); err != nil {
+		return err
+	}
 	if p.Mode == "undo" {
 		return s.executeUndoJob(ctx, p)
 	}
@@ -31,22 +41,32 @@ func (s *Service) HandleRemediationBatchMessage(ctx context.Context, msg mq.Mess
 		targetPlayers = p.Players[:p.CanarySize]
 	}
 	var lastErr string
+	var retryableErr error
 	for _, pid := range targetPlayers {
 		if err := s.executeRemediationPlayer(ctx, p, pid); err != nil {
 			lastErr = err.Error()
+			var prob gamebackend.Problem
+			if !errors.As(err, &prob) && retryableErr == nil {
+				retryableErr = err
+			}
 			if p.Phase == "canary" {
 				break
 			}
 		}
 	}
 
-	succeeded, skipped, failed := countRemediationItemStatuses(ctx, db, p.JobID)
+	succeeded, skipped, failed, countErr := countRemediationItemStatuses(ctx, db, p.JobID)
+	if countErr != nil {
+		return countErr
+	}
 	finalState, canaryPassed := resolveRemediationJobState(p, succeeded, skipped, failed)
-	_, _ = db.ExecContext(ctx,
+	if _, err := db.ExecContext(ctx,
 		"UPDATE remediation_jobs SET state=?,canary_passed=?,succeeded_players=?,skipped_players=?,failed_players=?,last_error=?,updated_at=? WHERE id=?",
 		finalState, canaryPassed, succeeded, skipped, failed, lastErr, time.Now().Unix(), p.JobID,
-	)
-	return nil
+	); err != nil {
+		return err
+	}
+	return retryableErr
 }
 
 func resolveRemediationJobState(p remediationJobMessage, succeeded, skipped, failed int) (string, bool) {
@@ -66,27 +86,31 @@ func resolveRemediationJobState(p remediationJobMessage, succeeded, skipped, fai
 	return "completed", canaryPassed
 }
 
-func countRemediationItemStatuses(ctx context.Context, db *sql.DB, jobID string) (succeeded, skipped, failed int) {
+func countRemediationItemStatuses(ctx context.Context, db *sql.DB, jobID string) (succeeded, skipped, failed int, err error) {
 	rows, err := db.QueryContext(ctx, "SELECT status,COUNT(*) FROM remediation_item_logs WHERE job_id=? GROUP BY status", jobID)
 	if err != nil {
-		return 0, 0, 0
+		return 0, 0, 0, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var st string
 		var cnt int
-		if rows.Scan(&st, &cnt) == nil {
-			switch st {
-			case "succeeded":
-				succeeded = cnt
-			case "skipped":
-				skipped = cnt
-			case "failed":
-				failed = cnt
-			}
+		if err := rows.Scan(&st, &cnt); err != nil {
+			return 0, 0, 0, err
+		}
+		switch st {
+		case "succeeded":
+			succeeded = cnt
+		case "skipped":
+			skipped = cnt
+		case "failed":
+			failed = cnt
 		}
 	}
-	return succeeded, skipped, failed
+	if err := rows.Err(); err != nil {
+		return 0, 0, 0, err
+	}
+	return succeeded, skipped, failed, nil
 }
 
 func (s *Service) executeRemediationPlayer(ctx context.Context, msg remediationJobMessage, pid string) error {
@@ -96,10 +120,15 @@ func (s *Service) executeRemediationPlayer(ctx context.Context, msg remediationJ
 	var alreadyLogged bool
 
 	err := s.Backend.Transaction(ctx, func(tx *sql.Tx) error {
+		alreadyLogged = false
 		var existing string
+		hasExisting := false
 		if err := tx.QueryRowContext(ctx, "SELECT status FROM remediation_item_logs WHERE job_id=? AND idempotency_key=? FOR UPDATE", msg.JobID, pid).Scan(&existing); err == nil {
-			alreadyLogged = true
-			return nil
+			if existing == "succeeded" || existing == "skipped" {
+				alreadyLogged = true
+				return nil
+			}
+			hasExisting = true
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -110,6 +139,13 @@ func (s *Service) executeRemediationPlayer(ctx context.Context, msg remediationJ
 		afterSnap["applied_actions"] = applied
 		bRaw, _ := json.Marshal(beforeSnap)
 		aRaw, _ := json.Marshal(afterSnap)
+		if hasExisting {
+			_, err = tx.ExecContext(ctx,
+				"UPDATE remediation_item_logs SET status='succeeded',before_snapshot=?,after_snapshot=?,detail='',created_at=? WHERE job_id=? AND idempotency_key=?",
+				bRaw, aRaw, now, msg.JobID, pid,
+			)
+			return err
+		}
 		_, err = tx.ExecContext(ctx,
 			"INSERT INTO remediation_item_logs(job_id,game_id,player_id,idempotency_key,phase,status,before_snapshot,after_snapshot,detail,created_at) VALUES(?,?,?,?,?,'succeeded',?,?,?,?)",
 			msg.JobID, msg.GameID, pid, pid, msg.Phase, bRaw, aRaw, "", now,
@@ -158,10 +194,12 @@ func (s *Service) recordRemediationPlayerError(ctx context.Context, msg remediat
 	if len(detail) > 500 {
 		detail = detail[:500]
 	}
-	_, _ = s.Backend.DBHandle().ExecContext(ctx,
-		"INSERT IGNORE INTO remediation_item_logs(job_id,game_id,player_id,idempotency_key,phase,status,before_snapshot,after_snapshot,detail,created_at) VALUES(?,?,?,?,?,?,JSON_OBJECT(),JSON_OBJECT(),?,?)",
+	if _, logErr := s.Backend.DBHandle().ExecContext(ctx,
+		"INSERT INTO remediation_item_logs(job_id,game_id,player_id,idempotency_key,phase,status,before_snapshot,after_snapshot,detail,created_at) VALUES(?,?,?,?,?,?,JSON_OBJECT(),JSON_OBJECT(),?,?) ON DUPLICATE KEY UPDATE status=IF(status IN ('succeeded','skipped'),status,VALUES(status)),detail=IF(status IN ('succeeded','skipped'),detail,VALUES(detail)),created_at=IF(status IN ('succeeded','skipped'),created_at,VALUES(created_at))",
 		msg.JobID, msg.GameID, pid, pid, msg.Phase, status, detail, time.Now().Unix(),
-	)
+	); logErr != nil {
+		return errors.Join(err, logErr)
+	}
 	if status == "skipped" {
 		return nil
 	}

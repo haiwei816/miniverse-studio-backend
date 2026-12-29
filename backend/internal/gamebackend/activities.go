@@ -93,6 +93,38 @@ func (s *Service) activeActivities(ctx context.Context, g string) ([]Activity, e
 	return configs, err
 }
 
+func (s *Service) allowClientEvent(game, player string, now time.Time) bool {
+	s.rate.eventMu.Lock()
+	defer s.rate.eventMu.Unlock()
+	if s.rate.eventLimits == nil {
+		s.rate.eventLimits = map[string]bucket{}
+	}
+	if !now.Before(s.rate.nextEventSweep) {
+		for k, b := range s.rate.eventLimits {
+			if now.Sub(b.start) >= time.Minute {
+				delete(s.rate.eventLimits, k)
+			}
+		}
+		s.rate.nextEventSweep = now.Add(time.Minute)
+	}
+	key := game + ":" + player
+	b, exists := s.rate.eventLimits[key]
+	if !exists {
+		if len(s.rate.eventLimits) >= 50000 {
+			return false
+		}
+		b = bucket{start: now}
+	} else if now.Sub(b.start) >= time.Minute {
+		b = bucket{start: now}
+	}
+	if b.n >= 30 {
+		return false
+	}
+	b.n++
+	s.rate.eventLimits[key] = b
+	return true
+}
+
 func (s *Service) activitiesRoutes(m *http.ServeMux) {
 	s.handle(m, "PUT /v1/games/{game}/activities", func(r *http.Request) (any, error) {
 		g, _, e := s.scope(r)
@@ -174,6 +206,12 @@ func (s *Service) activitiesRoutes(m *http.ServeMux) {
 		}
 		if b.ID == "" || len(b.ID) > 128 || b.Type == "" || len(b.Type) > 64 || b.Amount < 1 || b.Amount > 100000 {
 			return nil, bad(400, "invalid_event")
+		}
+		if !s.Sandbox && b.Amount > 100 {
+			return nil, bad(400, "invalid_event")
+		}
+		if !s.allowClientEvent(g, p, time.Now()) {
+			return nil, bad(429, "event_rate_limited")
 		}
 		duplicate := false
 		e = s.transaction(r.Context(), func(tx *sql.Tx) error {

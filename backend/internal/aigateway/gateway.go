@@ -123,3 +123,13 @@ func (s *Session) HookLLMOutput(ctx context.Context, summary, rootCause, rec str
 	}
 	return s.Vault.Unmask(summary), s.Vault.Unmask(rootCause), s.Vault.Unmask(rec), false, ""
 }
+
+// HookTextOutput validates free-form model replies against forbidden ungrounded write claims
+// and unmasks safe PII placeholders before returning output to the caller.
+func (s *Session) HookTextOutput(ctx context.Context, text string) (out string, blockedReason string) {
+	if ok, why := VerifyGroundedness(text, "", "", nil, nil); !ok {
+		s.emit(ctx, StageLLMOutput, "block", why, 0, nil)
+		return "", why
+	}
+	return s.Vault.Unmask(text), ""
+}

@@ -14,21 +14,26 @@ const (
 )
 
 type RoomConfig struct {
-	RoomID       string
-	MatchID      string
-	GameID       string
-	InstanceID   string
-	BoardID      string
-	Season       string
-	RewardItem   string
-	WinnerReward int64
-	Seed         uint32
-	MaxTicks     int
-	TickInterval time.Duration
-	Players      []string
-	Dispatcher   *SettlementDispatcher
-	Telemetry    *telemetry.Recorder
-	OnClosed     func(roomID string)
+	RoomID           string
+	MatchID          string
+	GameID           string
+	InstanceID       string
+	Mode             string
+	HostID           string
+	HostGraceTimeout time.Duration
+	MaxDuration      time.Duration
+	BoardID          string
+	Season           string
+	RewardItem       string
+	WinnerReward     int64
+	Seed             uint32
+	MaxTicks         int
+	TickInterval     time.Duration
+	Players          []string
+	Sim              Simulation
+	Dispatcher       *SettlementDispatcher
+	Telemetry        *telemetry.Recorder
+	OnClosed         func(roomID string)
 }
 
 type attachReq struct {
@@ -43,25 +48,27 @@ type attachResp struct {
 
 type inputEnvelope struct {
 	playerID string
+	role     string
 	frame    ClientFrame
 }
 
-// Room runs a single-goroutine lock-free Actor owning ArenaState, DeltaRing, and attached ClientConns.
+// Room runs a single-goroutine lock-free Actor owning a Simulation, DeltaRing, and attached ClientConns.
 //
 // Concurrency invariants:
-//   - ArenaState and DeltaRing are mutated exclusively inside runLoop().
+//   - Simulation and DeltaRing are mutated exclusively inside runLoop().
 //   - External callers communicate via bounded channels (attachCh, detachCh, inputCh, drainCh)
 //     and exit cleanly when stopCh/doneCh closes.
 type Room struct {
-	cfg      RoomConfig
-	arena    *ArenaState
-	ring     *DeltaRing
-	clients  map[string]*ClientConn
-	tickDur  time.Duration
-	attachCh chan attachReq
-	detachCh chan *ClientConn
-	inputCh  chan inputEnvelope
-	drainCh  chan struct{}
+	cfg         RoomConfig
+	sim         Simulation
+	maxTicks    int
+	ring        *DeltaRing
+	clients     map[string]*ClientConn
+	tickDur     time.Duration
+	attachCh    chan attachReq
+	detachCh    chan *ClientConn
+	inputCh     chan inputEnvelope
+	drainCh     chan struct{}
 	stopOnce    sync.Once
 	stopCh      chan struct{}
 	doneCh      chan struct{}
@@ -73,9 +80,19 @@ func NewRoom(cfg RoomConfig) *Room {
 	if tickDur <= 0 {
 		tickDur = DefaultTickInterval
 	}
+	var sim Simulation
+	switch {
+	case cfg.Sim != nil:
+		sim = cfg.Sim
+	case cfg.Mode == ModeRelayV1:
+		sim = NewRelaySim(cfg)
+	default:
+		sim = NewArenaSim(cfg.Seed, cfg.Players, cfg.MaxTicks)
+	}
 	r := &Room{
 		cfg:      cfg,
-		arena:    NewArenaState(cfg.Seed, cfg.Players, cfg.MaxTicks),
+		sim:      sim,
+		maxTicks: sim.MaxTicks(),
 		ring:     NewDeltaRing(128),
 		clients:  make(map[string]*ClientConn, len(cfg.Players)),
 		tickDur:  tickDur,
@@ -116,9 +133,13 @@ func (r *Room) Detach(conn *ClientConn) {
 }
 
 func (r *Room) EnqueueInput(playerID string, frame ClientFrame) {
+	r.EnqueueInputWithRole(playerID, "", frame)
+}
+
+func (r *Room) EnqueueInputWithRole(playerID, role string, frame ClientFrame) {
 	select {
 	case <-r.doneCh:
-	case r.inputCh <- inputEnvelope{playerID: playerID, frame: frame}:
+	case r.inputCh <- inputEnvelope{playerID: playerID, role: role, frame: frame}:
 	default:
 		if r.cfg.Telemetry != nil {
 			r.cfg.Telemetry.RecordRoomInputDrop()
@@ -140,10 +161,11 @@ func (r *Room) StatusSnapshot() map[string]any {
 		"room_id":     r.cfg.RoomID,
 		"match_id":    r.cfg.MatchID,
 		"game_id":     r.cfg.GameID,
+		"mode":        r.sim.Mode(),
 		"instance_id": r.cfg.InstanceID,
 		"players":     len(r.cfg.Players),
 		"tick":        r.currentTick.Load(),
-		"max_ticks":   r.arena.MaxTicks,
+		"max_ticks":   r.maxTicks,
 	}
 }
 
@@ -159,12 +181,16 @@ func (r *Room) runLoop() {
 	for {
 		select {
 		case <-r.stopCh:
-			r.finishAndSettle()
+			r.abortOnStop()
 			return
 		case req := <-r.attachCh:
 			req.replyCh <- attachResp{err: r.handleAttach(req.conn, req.lastSeq)}
 		case c := <-r.detachCh:
 			r.handleDetach(c)
+			if r.sim.Finished() {
+				r.finishAndSettle()
+				return
+			}
 		case env := <-r.inputCh:
 			if env.frame.Type == "ping" {
 				if c := r.clients[env.playerID]; c != nil {
@@ -172,10 +198,14 @@ func (r *Room) runLoop() {
 				}
 				continue
 			}
-			r.arena.QueueInput(env.playerID, PlayerInputCmd{DX: env.frame.DX, DY: env.frame.DY, Dash: env.frame.Dash, Seq: env.frame.Seq})
+			r.dispatchOutbound(r.sim.OnInput(env.playerID, env.role, env.frame, time.Now()))
+			if r.sim.Finished() {
+				r.finishAndSettle()
+				return
+			}
 		case <-timer.C:
 			r.stepAndBroadcast()
-			if r.arena.Finished() {
+			if r.sim.Finished() {
 				r.finishAndSettle()
 				return
 			}
@@ -192,17 +222,16 @@ func (r *Room) runLoop() {
 }
 
 func (r *Room) handleAttach(c *ClientConn, lastSeq uint64) error {
+	now := time.Now()
 	if old, ok := r.clients[c.PlayerID]; ok && old != nil && old != c {
 		old.Close("replaced_by_reconnect")
 	}
 	r.clients[c.PlayerID] = c
-	r.arena.SetConnected(c.PlayerID, true)
+	postJoin := r.sim.OnJoin(c.PlayerID, c.Role, now)
 
-	seq := uint64(r.arena.Tick)
 	mode := "fresh"
 	var missed []TickDeltaView
-	var snapPlayers []PlayerState
-	var snapOrbs []OrbState
+	needSnapshot := false
 
 	if lastSeq > 0 {
 		if frames, ok := r.ring.CatchUp(lastSeq); ok {
@@ -210,104 +239,128 @@ func (r *Room) handleAttach(c *ClientConn, lastSeq uint64) error {
 			missed = frames
 		} else {
 			mode = "snapshot_fallback"
-			snapPlayers = append([]PlayerState(nil), r.arena.Players...)
-			snapOrbs = append([]OrbState(nil), r.arena.Orbs...)
+			needSnapshot = true
 		}
 		if r.cfg.Telemetry != nil {
 			r.cfg.Telemetry.RecordRoomReconnect()
 		}
 	} else {
-		snapPlayers = append([]PlayerState(nil), r.arena.Players...)
-		snapOrbs = append([]OrbState(nil), r.arena.Orbs...)
+		needSnapshot = true
 	}
 
-	c.TrySend(ServerFrame{
+	welcome := ServerFrame{
 		Type:         "welcome",
 		RoomID:       r.cfg.RoomID,
 		MatchID:      r.cfg.MatchID,
 		PlayerID:     c.PlayerID,
-		Seq:          seq,
+		Role:         c.Role,
+		Mode:         r.sim.Mode(),
 		RecoveryMode: mode,
 		MissedFrames: missed,
-		Players:      snapPlayers,
-		Orbs:         snapOrbs,
-		ServerTS:     time.Now().UnixMilli(),
-	})
+		ServerTS:     now.UnixMilli(),
+	}
+	r.sim.PopulateWelcome(&welcome, c.PlayerID, c.Role, needSnapshot)
+	c.TrySend(welcome)
+	r.dispatchOutbound(postJoin)
 	return nil
 }
 
 func (r *Room) handleDetach(c *ClientConn) {
 	if cur, ok := r.clients[c.PlayerID]; ok && cur == c {
 		delete(r.clients, c.PlayerID)
-		r.arena.SetConnected(c.PlayerID, false)
+		r.dispatchOutbound(r.sim.OnLeave(c.PlayerID, time.Now()))
+	}
+}
+
+func (r *Room) dispatchOutbound(items []Outbound) {
+	for _, item := range items {
+		if item.Delta != nil {
+			r.ring.Push(*item.Delta)
+		}
+		frame := item.Frame
+		if frame.RoomID == "" {
+			frame.RoomID = r.cfg.RoomID
+		}
+		if frame.ServerTS == 0 {
+			frame.ServerTS = time.Now().UnixMilli()
+		}
+		switch item.Target {
+		case TargetBroadcast:
+			if raw, err := json.Marshal(frame); err == nil {
+				for _, c := range r.clients {
+					c.TrySendRaw(raw)
+				}
+			}
+		case TargetBroadcastExcept:
+			if raw, err := json.Marshal(frame); err == nil {
+				for pid, c := range r.clients {
+					if pid == item.ExcludePlayerID {
+						continue
+					}
+					c.TrySendRaw(raw)
+				}
+			}
+		case TargetPlayer:
+			if c := r.clients[item.ToPlayerID]; c != nil {
+				c.TrySend(frame)
+			}
+		}
 	}
 }
 
 func (r *Room) stepAndBroadcast() {
 	t0 := time.Now()
-	delta := r.arena.StepTick()
-	r.currentTick.Store(int64(r.arena.Tick))
-	r.ring.Push(delta)
-
-	frame := ServerFrame{
-		Type:        "tick_delta",
-		RoomID:      r.cfg.RoomID,
-		Seq:         delta.Seq,
-		Keyframe:    delta.Keyframe,
-		Players:     delta.Players,
-		Orbs:        delta.Orbs,
-		OrbsAdded:   delta.OrbsAdded,
-		OrbsRemoved: delta.OrbsRemoved,
-		ServerTS:    time.Now().UnixMilli(),
-	}
-	if raw, err := json.Marshal(frame); err == nil {
-		for _, c := range r.clients {
-			c.TrySendRaw(raw)
-		}
-	}
+	items := r.sim.Step(t0)
+	r.currentTick.Store(int64(r.sim.Tick()))
+	r.dispatchOutbound(items)
 	if r.cfg.Telemetry != nil {
 		r.cfg.Telemetry.RecordRoomTickUS(time.Since(t0).Microseconds())
 	}
 }
 
-func (r *Room) finishAndSettle() {
-	winnerID, ranked := r.arena.Results()
-	hashHex := r.arena.StateHashHex()
-	finalFrame := ServerFrame{
-		Type:      "match_over",
-		RoomID:    r.cfg.RoomID,
-		MatchID:   r.cfg.MatchID,
-		Seq:       uint64(r.arena.Tick),
-		Players:   append([]PlayerState(nil), r.arena.Players...),
-		WinnerID:  winnerID,
-		StateHash: hashHex,
-		TickCount: r.arena.Tick,
-		ServerTS:  time.Now().UnixMilli(),
+func (r *Room) abortOnStop() {
+	if r.sim.Finished() {
+		r.finishAndSettle()
+		return
+	}
+	finalFrame, _, _ := r.sim.Finish(r.cfg)
+	if finalFrame.RoomID == "" {
+		finalFrame.RoomID = r.cfg.RoomID
+	}
+	if finalFrame.MatchID == "" {
+		finalFrame.MatchID = r.cfg.MatchID
+	}
+	if finalFrame.Reason == "" || finalFrame.Reason == "completed" {
+		finalFrame.Reason = "aborted"
+	}
+	if finalFrame.ServerTS == 0 {
+		finalFrame.ServerTS = time.Now().UnixMilli()
 	}
 	if raw, err := json.Marshal(finalFrame); err == nil {
 		for _, c := range r.clients {
 			c.TrySendRaw(raw)
 		}
 	}
-	if r.cfg.Dispatcher != nil {
-		r.cfg.Dispatcher.Submit(SettlementRequest{
-			MatchID:          r.cfg.MatchID,
-			GameID:           r.cfg.GameID,
-			RoomID:           r.cfg.RoomID,
-			InstanceID:       r.cfg.InstanceID,
-			BoardID:          r.cfg.BoardID,
-			Season:           r.cfg.Season,
-			RewardItem:       r.cfg.RewardItem,
-			WinnerReward:     r.cfg.WinnerReward,
-			Seed:             r.arena.Seed,
-			TickCount:        r.arena.Tick,
-			WinnerID:         winnerID,
-			StateHash:        hashHex,
-			StateHashUint64:  r.arena.StateHash,
-			SuspiciousInputs: r.arena.SuspiciousInputs,
-			ActionLog:        r.arena.ActionLog(),
-			Ranked:           ranked,
-		})
+}
+
+func (r *Room) finishAndSettle() {
+	finalFrame, settlement, shouldSettle := r.sim.Finish(r.cfg)
+	if finalFrame.RoomID == "" {
+		finalFrame.RoomID = r.cfg.RoomID
+	}
+	if finalFrame.MatchID == "" {
+		finalFrame.MatchID = r.cfg.MatchID
+	}
+	if finalFrame.ServerTS == 0 {
+		finalFrame.ServerTS = time.Now().UnixMilli()
+	}
+	if raw, err := json.Marshal(finalFrame); err == nil {
+		for _, c := range r.clients {
+			c.TrySendRaw(raw)
+		}
+	}
+	if shouldSettle && r.cfg.Dispatcher != nil {
+		r.cfg.Dispatcher.Submit(settlement)
 	}
 }
 
@@ -319,8 +372,8 @@ func (r *Room) cleanupOnExit() {
 	if r.cfg.Telemetry != nil {
 		r.cfg.Telemetry.AddRoomsActive(-1)
 	}
-	close(r.doneCh)
 	if r.cfg.OnClosed != nil {
 		r.cfg.OnClosed(r.cfg.RoomID)
 	}
+	close(r.doneCh)
 }

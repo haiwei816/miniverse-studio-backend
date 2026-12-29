@@ -521,12 +521,30 @@ func (s *Service) companionChatFor(r *http.Request, p, game string) (any, error)
 		if blocked != "" {
 			return nil, bad(400, blocked)
 		}
-		maskedSys, _ := gw.HookLLMInput(r.Context(), companionSystemPrompt(c, world, mem))
-		reply, e = callCompanionModel(r.Context(), endpoint, s.CompanionAPIKey, s.CompanionModel, s.Sandbox, maskedSys, maskedMsg, b.History...)
+		if e := validateCompanionHistory(b.History); e != nil {
+			return nil, e
+		}
+		maskedHistory := make([]companionMessage, len(b.History))
+		for i, h := range b.History {
+			mh, hBlocked := gw.HookLLMInput(r.Context(), h.Content)
+			if hBlocked != "" {
+				return nil, bad(400, hBlocked)
+			}
+			maskedHistory[i] = companionMessage{Role: h.Role, Content: mh}
+		}
+		maskedSys, sysBlocked := gw.HookLLMInput(r.Context(), companionSystemPrompt(c, world, mem))
+		if sysBlocked != "" {
+			return nil, bad(400, sysBlocked)
+		}
+		reply, e = callCompanionModel(r.Context(), endpoint, s.CompanionAPIKey, s.CompanionModel, s.Sandbox, maskedSys, maskedMsg, maskedHistory...)
 		if e != nil {
 			return nil, e
 		}
-		reply = gw.Vault.Unmask(reply)
+		outReply, outBlocked := gw.HookTextOutput(r.Context(), reply)
+		if outBlocked != "" {
+			return nil, bad(400, outBlocked)
+		}
+		reply = outReply
 	}
 	current, e := s.companionContext(r.Context(), p)
 	if e != nil {

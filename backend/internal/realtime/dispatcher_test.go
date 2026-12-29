@@ -3,6 +3,7 @@ package realtime
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -146,6 +147,11 @@ func (s *miniRESP2ListServer) serveConn(c net.Conn) {
 			for _, v := range args[2:] {
 				s.lists[args[1]] = append([]string{v}, s.lists[args[1]]...)
 			}
+			n := len(s.lists[args[1]])
+			s.mu.Unlock()
+			out = fmt.Sprintf(":%d\r\n", n)
+		case "LLEN":
+			s.mu.Lock()
 			n := len(s.lists[args[1]])
 			s.mu.Unlock()
 			out = fmt.Sprintf(":%d\r\n", n)
@@ -411,6 +417,41 @@ func (s *miniRESP2ListServer) execEval(args []string) string {
 			}
 		}
 		return ":1\r\n"
+
+	case strings.Contains(script, "-- roster_join_v1"):
+		rKey := keys[0]
+		gameID, playerID := argv[0], argv[1]
+		raw, ok := s.kv[rKey]
+		if !ok {
+			return resp2StringArray("not_found", "")
+		}
+		var rec redisRosterRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil || rec.GameID != gameID {
+			return resp2StringArray("not_found", "")
+		}
+		for _, p := range rec.Roster {
+			if p == playerID {
+				return resp2StringArray("ok", raw)
+			}
+		}
+		mode := rec.Mode
+		if mode == "" {
+			mode = ModeArenaV1
+		}
+		if mode != ModeRelayV1 {
+			return resp2StringArray("player_not_in_roster", "")
+		}
+		maxP := rec.MaxPlayers
+		if maxP <= 0 {
+			maxP = 4
+		}
+		if len(rec.Roster) >= maxP {
+			return resp2StringArray("room_full", "")
+		}
+		rec.Roster = append(rec.Roster, playerID)
+		updated, _ := json.Marshal(rec)
+		s.kv[rKey] = string(updated)
+		return resp2StringArray("ok", string(updated))
 
 	default:
 		return "-ERR unsupported script\r\n"

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"miniverse/backend/internal/telemetry"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -41,6 +42,7 @@ type SettlementDispatcher struct {
 	ch               chan SettlementRequest
 	flushCh          chan chan struct{}
 	stopCh           chan struct{}
+	needsRecover     atomic.Bool
 	closeOnce        sync.Once
 	wg               sync.WaitGroup
 }
@@ -220,7 +222,22 @@ func (d *SettlementDispatcher) retryLoop() {
 		case <-d.stopCh:
 			return
 		case <-ticker.C:
-			for i := 0; i < 32; i++ {
+			if d.needsRecover.Swap(false) {
+				d.recoverProcessing()
+			}
+			batchLimit := 32
+			lCtx, lCancel := context.WithTimeout(context.Background(), time.Second)
+			if n, err := d.rdb.LLen(lCtx, settlePendingKey).Result(); err == nil {
+				if n <= 0 {
+					lCancel()
+					continue
+				}
+				if int(n) < batchLimit {
+					batchLimit = int(n)
+				}
+			}
+			lCancel()
+			for i := 0; i < batchLimit; i++ {
 				if !d.retryOne() {
 					break
 				}
@@ -235,7 +252,12 @@ func (d *SettlementDispatcher) retryLoop() {
 }
 
 func (d *SettlementDispatcher) recoverProcessing() {
-	for i := 0; i < 256; i++ {
+	for {
+		select {
+		case <-d.stopCh:
+			return
+		default:
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		_, err := d.rdb.LMove(ctx, settleProcessingKey, settlePendingKey, "RIGHT", "LEFT").Result()
 		cancel()
@@ -258,31 +280,52 @@ func (d *SettlementDispatcher) retryOne() bool {
 		return true
 	}
 	sErr := d.trySettleOnce(req)
-	d.lremProcessing(raw)
 	if sErr == nil {
+		d.lremProcessing(raw)
 		return true
 	}
 	req.Attempts++
 	d.recordFailure(req, sErr)
 	if IsPermanentSettleError(sErr) || req.Attempts >= maxSettleRetry {
-		d.pushDead(req, sErr)
-		return false
+		if d.pushDeadChecked(req, sErr) {
+			d.lremProcessing(raw)
+		} else {
+			d.needsRecover.Store(true)
+		}
+		return true
 	}
 	nextRaw, mErr := json.Marshal(req)
 	if mErr != nil {
-		return false
+		return true
 	}
 	rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer rCancel()
-	_ = d.rdb.LPush(rCtx, settlePendingKey, string(nextRaw)).Err()
-	return false
+	pushErr := d.rdb.LPush(rCtx, settlePendingKey, string(nextRaw)).Err()
+	rCancel()
+	if pushErr == nil {
+		d.lremProcessing(raw)
+	} else {
+		d.needsRecover.Store(true)
+		slog.Error("failed to requeue settlement to pending; keeping in processing", "match_id", req.MatchID, "err", pushErr)
+	}
+	return true
 }
 
 func (d *SettlementDispatcher) pushDead(req SettlementRequest, sErr error) {
+	_ = d.pushDeadChecked(req, sErr)
+}
+
+func (d *SettlementDispatcher) pushDeadChecked(req SettlementRequest, sErr error) bool {
+	pushed := true
 	if d.rdb != nil {
-		if nextRaw, mErr := json.Marshal(req); mErr == nil {
+		nextRaw, mErr := json.Marshal(req)
+		if mErr != nil {
+			pushed = false
+		} else {
 			rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = d.rdb.LPush(rCtx, settleDeadKey, string(nextRaw)).Err()
+			if err := d.rdb.LPush(rCtx, settleDeadKey, string(nextRaw)).Err(); err != nil {
+				pushed = false
+				slog.Error("failed to push dead settlement to redis DLQ", "match_id", req.MatchID, "err", err)
+			}
 			rCancel()
 		}
 	}
@@ -302,6 +345,7 @@ func (d *SettlementDispatcher) pushDead(req SettlementRequest, sErr error) {
 			},
 		})
 	}
+	return pushed
 }
 
 func (d *SettlementDispatcher) lremProcessing(raw string) {
